@@ -34,21 +34,34 @@ async function load(){
  if(f.dir)return;
  const row=document.createElement('div'),name=document.createElement('span'),size=document.createElement('small'),link=document.createElement('a');
  row.className='row';name.textContent=f.name;size.textContent=f.size.toLocaleString()+' bytes';
- name.append(document.createElement('br'),size);link.href=url('/file/'+i);link.textContent='Download';row.append(name,link);$('list').append(row);
+ name.append(document.createElement('br'),size);link.href=url('/file/'+i);link.textContent='Download';link.setAttribute('aria-label','Download '+f.name);row.append(name,link);$('list').append(row);
  });
 }
-load().catch(()=>$('count').textContent='Session unavailable');
+load().catch(()=>$('count').textContent='Session unavailable. Ask the sender for a fresh link.');
 async function upload(files){
- for(const file of Array.from(files)){
- $('status').textContent='Sending '+file.name;
- try{if(file.size>33554432)throw Error();
- const res=await fetch(url('/upload')+'&name='+encodeURIComponent(file.name),{method:'POST',body:file});
- if(!res.ok)throw Error();
- $('status').textContent='Sent '+file.name;
- }catch{$('status').textContent='Could not send '+file.name;break}
+ const queue=Array.from(files);
+ for(const [index,file] of queue.entries()){
+  const status=$('status');
+  status.textContent='Sending '+(index+1)+' of '+queue.length+': '+file.name;
+  try{
+   if(file.size>33554432)throw Error('Choose a file of 32 MiB or less.');
+   const res=await fetch(url('/upload')+'&name='+encodeURIComponent(file.name),{method:'POST',body:file});
+   if(res.status===401)throw Error('Ask the sender for a fresh link.');
+   if(res.status===429)throw Error('The sender is busy. Try again shortly.');
+   if(!res.ok)throw Error('Check the session with the sender and retry.');
+   status.textContent='Sent '+(index+1)+' of '+queue.length+': '+file.name;
+  }catch(error){
+   const detail=error instanceof TypeError?'Check your connection and select the file again.':error.message;
+   status.textContent='Could not send '+file.name+'. '+detail+' Completed '+index+' of '+queue.length+'.';
+   break;
+  }
  }
 }
-$('picker').onchange=e=>upload(e.target.files);
+$('picker').onchange=e=>{
+ const files=Array.from(e.target.files);
+ e.target.value='';
+ return upload(files);
+};
 $('drop').ondragover=e=>{e.preventDefault();$('drop').classList.add('over')};
 $('drop').ondragleave=()=>$('drop').classList.remove('over');
 $('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('over');upload(e.dataTransfer.files)};

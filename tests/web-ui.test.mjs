@@ -9,6 +9,7 @@ const code=html.match(/<script>([\s\S]+?)<\/script>/)[1];
 class Element {
   children=[];
   classList={add(){}, remove(){}};
+  setAttribute(name,value){this[name]=value}
   append(...nodes){this.children.push(...nodes)}
   set innerHTML(value){throw Error('Unsafe markup insertion')}
 }
@@ -33,12 +34,13 @@ test('Untrusted names are plain text and folder indexes are preserved',async()=>
   assert.equal(nodes.zip.href,'/archive?t=fixture');
   const row=nodes.list.children[0];
   assert.equal(row.children[0].textContent,name);
+  assert.equal(row.children[1]['aria-label'],'Download '+name);
   assert.equal(row.children[1].href,'/file/1?t=fixture');
 });
 test('Single item hides archive and invalid sessions fail closed',async()=>{
   assert.equal((await render([{name:'notes.txt',size:0}])).nodes.zip.hidden,true);
   const {nodes}=await render([],false);
-  assert.equal(nodes.count.textContent,'Session unavailable');
+  assert.equal(nodes.count.textContent,'Session unavailable. Ask the sender for a fresh link.');
   assert.equal(nodes.list.children.length,0);
 });
 test('Uploads encode names and reject files above the size limit',async()=>{
@@ -48,5 +50,6 @@ test('Uploads encode names and reject files above the size limit',async()=>{
   assert.equal(requests[1].method,'POST');
   await nodes.picker.onchange({target:{files:[{name:'large',size:33554433}]}});
   assert.equal(requests.length,2);
-  assert.match(nodes.status.textContent,/Could not send/);
+  assert.match(nodes.status.textContent,/32 MiB or less/);
+  assert.match(nodes.status.textContent,/Completed 0 of 1/);
 });
