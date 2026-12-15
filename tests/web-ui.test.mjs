@@ -14,12 +14,13 @@ class Element {
   set innerHTML(value){throw Error('Unsafe markup insertion')}
 }
 
-async function render(files,ok=true){
+async function render(files,ok=true,uploadStatus=201){
   const nodes=Object.fromEntries(Array.from(html.matchAll(/id="(\w+)"/g),m=>[m[1],new Element()]));
   const requests=[];
   const document={getElementById:id=>nodes[id],createElement:()=>new Element()};
   const fetch=async(url,options)=>{
     requests.push({url,method:options?.method??'GET'});
+    if(options?.method==='POST')return {ok:uploadStatus===201,status:uploadStatus};
     return {ok,json:async()=>files};
   };
   runInNewContext(code,{document,fetch,location:{search:'?t=fixture'}},{timeout:1000});
@@ -52,4 +53,20 @@ test('Uploads encode names and reject files above the size limit',async()=>{
   assert.equal(requests.length,2);
   assert.match(nodes.status.textContent,/32 MiB or less/);
   assert.match(nodes.status.textContent,/Completed 0 of 1/);
+});
+
+test('An unavailable session sends no dropped file body',async()=>{
+  const {nodes,requests}=await render([],false);
+  await nodes.drop.ondrop({preventDefault(){},dataTransfer:{files:[{name:'fixture',size:1}]}});
+  assert.deepEqual(requests.map(r=>r.method),['GET']);
+});
+
+test('An expired upload stops the queue and disables subsequent submissions',async()=>{
+  const {nodes,requests}=await render([],true,401);
+  const target={files:[{name:'first',size:1},{name:'second',size:1}]};
+  await nodes.picker.onchange({target});
+  await nodes.picker.onchange({target});
+  assert.equal(nodes.picker.disabled,true);
+  assert.match(nodes.status.textContent,/fresh link/);
+  assert.deepEqual(requests.map(r=>r.method),['GET','POST']);
 });

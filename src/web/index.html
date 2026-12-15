@@ -18,13 +18,14 @@ a,label{cursor:pointer;color:inherit;text-decoration:underline;text-underline-of
 <header>warpdrop <small>Local HTTPS session</small></header>
 <main><h1>Shared with you</h1><p>Keep the sender connected until your downloads finish.</p>
 <section><div class="bar"><strong id="count">Loading files...</strong><a id="zip" hidden>Get ZIP</a></div><div id="list"></div></section>
-<label id="drop">Drop files here or choose from this device<input id="picker" type="file" multiple></label>
+<label id="drop">Drop files here or choose from this device<input id="picker" type="file" disabled multiple></label>
 <p>Uploads go to the sender's inbox. Up to 32 MiB per file.</p>
 <p id="status" role="status" aria-live="polite"></p></main>
 <footer><small>Keep this link private. Anyone with it can access the session.</small></footer>
 <script>
 const $=id=>document.getElementById(id),query=location.search;
 const url=path=>path+query;
+let acceptingUploads=false;
 async function load(){
  const res=await fetch(url('/files'));if(!res.ok)throw Error();
  const files=await res.json(),n=files.filter(f=>!f.dir).length;
@@ -36,9 +37,12 @@ async function load(){
  row.className='row';name.textContent=f.name;size.textContent=f.size.toLocaleString()+' bytes';
  name.append(document.createElement('br'),size);link.href=url('/file/'+i);link.textContent='Download';link.setAttribute('aria-label','Download '+f.name);row.append(name,link);$('list').append(row);
  });
+ acceptingUploads=true;
+ $('picker').disabled=false;
 }
 load().catch(()=>$('count').textContent='Session unavailable. Ask the sender for a fresh link.');
 async function upload(files){
+ if(!acceptingUploads)return;
  const queue=Array.from(files);
  for(const [index,file] of queue.entries()){
   const status=$('status');
@@ -46,7 +50,11 @@ async function upload(files){
   try{
    if(file.size>33554432)throw Error('Choose a file of 32 MiB or less.');
    const res=await fetch(url('/upload')+'&name='+encodeURIComponent(file.name),{method:'POST',body:file});
-   if(res.status===401)throw Error('Ask the sender for a fresh link.');
+   if(res.status===401){
+    acceptingUploads=false;
+    $('picker').disabled=true;
+    throw Error('Ask the sender for a fresh link.');
+   }
    if(res.status===429)throw Error('The sender is busy. Try again shortly.');
    if(!res.ok)throw Error('Check the session with the sender and retry.');
    status.textContent='Sent '+(index+1)+' of '+queue.length+': '+file.name;
