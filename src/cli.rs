@@ -34,6 +34,9 @@ pub enum Command {
     },
     /// Receive a file or directory
     Recv {
+        /// Explicitly accept an authenticated file offer without prompting
+        #[arg(long)]
+        accept: bool,
         #[command(flatten)]
         peer: Peer,
         #[arg(long, default_value = ".")]
@@ -81,6 +84,19 @@ mod tests {
     fn arguments() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+        for (args, expected) in [
+            (vec!["warpdrop", "recv", "4-cobalt-anvil"], false),
+            (vec!["warpdrop", "recv", "4-cobalt-anvil", "--accept"], true),
+        ] {
+            let Command::Recv { accept, .. } = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected receiver");
+            };
+            assert_eq!(accept, expected);
+        }
+        assert!(
+            Cli::try_parse_from(["warpdrop", "clip", "recv", "4-cobalt-anvil", "--accept"])
+                .is_err()
+        );
         assert!(Cli::try_parse_from(["warpdrop", "send", "folder", "--streams", "0"]).is_err());
         assert!(
             Cli::try_parse_from(["warpdrop", "clip", "recv", "4-cobalt-anvil", "--quiet"]).is_ok()

@@ -32,7 +32,9 @@ async fn clipboard_and_wrong_code() -> Result<()> {
                     false,
                     report()
                 ),
-                receive(addr, code, None, 1, report())
+                receive(addr, code, None, 1, report(), |_| panic!(
+                    "clipboard must not prompt"
+                ))
             )
         })
         .await?;
@@ -68,7 +70,8 @@ async fn resume_scenario() -> Result<()> {
         let tx = report();
         let rx = report();
         let mut progress = rx.subscribe();
-        let mut receiving = tokio::spawn(receive(addr, CODE, Some(out.clone()), 2, rx));
+        let mut receiving =
+            tokio::spawn(receive(addr, CODE, Some(out.clone()), 2, rx, |_| Ok(true)));
         let sent = send(&ep, CODE, Offer::Files(src.clone()), 4, true, tx.clone());
         let check = async {
             if first {
@@ -102,4 +105,64 @@ async fn resume_scenario() -> Result<()> {
     let copy = Source::build(out.join("bundle"), 1 << 20).await?;
     assert_eq!(copy.manifest, src.manifest);
     Ok::<_, anyhow::Error>(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authenticated_file_consent() -> Result<()> {
+    init();
+    let tmp = tempfile::tempdir()?;
+    let input = tmp.path().join("sample.txt");
+    fs::write(&input, b"synthetic")?;
+    let source = Arc::new(Source::build(input, 32).await?);
+    for (scenario, accept) in [
+        ("decline", false),
+        ("accept", true),
+        ("collision", true),
+        ("wrong-code", true),
+    ] {
+        let out = tmp.path().join(scenario);
+        let dst = out.join("sample.txt");
+        if scenario == "collision" {
+            fs::create_dir(&out)?;
+            fs::write(&dst, b"original")?;
+        }
+        let ep = listen(0)?;
+        let addr = ([127, 0, 0, 1], ep.local_addr()?.port()).into();
+        let mut prompted = false;
+        let code = if scenario == "wrong-code" {
+            "5-cobalt-anvil"
+        } else {
+            CODE
+        };
+        let (sent, received) = timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                send(&ep, CODE, Offer::Files(source.clone()), 1, false, report()),
+                receive(addr, code, Some(out.clone()), 1, report(), |offer| {
+                    prompted = true;
+                    assert_eq!(offer.name, "sample.txt");
+                    assert!(!offer.directory);
+                    assert_eq!(offer.total_bytes, 9);
+                    assert_eq!(offer.destination, dst);
+                    assert_eq!(out.exists(), scenario == "collision");
+                    Ok(accept)
+                })
+            )
+        })
+        .await?;
+        assert_eq!(prompted, scenario != "wrong-code");
+        if scenario == "accept" {
+            sent?;
+            received?;
+            assert_eq!(fs::read(&dst)?, b"synthetic");
+        } else {
+            assert!(sent.is_err() && received.is_err());
+            if scenario == "collision" {
+                assert_eq!(fs::read(&dst)?, b"original");
+                assert_eq!(fs::read_dir(&out)?.count(), 1);
+            } else {
+                assert!(!out.exists());
+            }
+        }
+    }
+    Ok(())
 }

@@ -5,7 +5,7 @@ use anyhow::{ensure, Result};
 use clap::Parser;
 use cli::{Cli, Clip, Command, Peer};
 use std::{
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::PathBuf,
     sync::Arc,
 };
@@ -47,7 +47,12 @@ async fn main() -> Result<()> {
             }
             offer(Offer::Files(src), port, streams, !no_compress, quiet).await
         }
-        Command::Recv { peer, out, streams } => get(peer, Some(out), streams, quiet).await,
+        Command::Recv {
+            peer,
+            out,
+            streams,
+            accept,
+        } => get(peer, Some(out), streams, quiet, accept).await,
         Command::Clip {
             action: Clip::Send { text, port },
         } => {
@@ -66,7 +71,7 @@ async fn main() -> Result<()> {
         }
         Command::Clip {
             action: Clip::Recv { peer },
-        } => get(peer, None, 1, quiet).await,
+        } => get(peer, None, 1, quiet, false).await,
     }
 }
 async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bool) -> Result<()> {
@@ -95,15 +100,31 @@ async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bo
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.wait_idle()).await;
     result
 }
-async fn get(peer: Peer, out: Option<PathBuf>, streams: usize, quiet: bool) -> Result<()> {
+async fn get(
+    peer: Peer,
+    out: Option<PathBuf>,
+    streams: usize,
+    quiet: bool,
+    accept: bool,
+) -> Result<()> {
     validate_code(&peer.code)?;
     let p = transport::report();
+    if out.is_some() && !accept {
+        ensure!(io::stdin().is_terminal() && io::stderr().is_terminal(),
+            "file receipt needs an interactive terminal; pass --accept to authorize unattended receipt");
+    }
     let text = tui::show(quiet, &peer.code, "receiver", p.clone(), async {
         let addr = match peer.addr {
             Some(a) => a,
             None => transport::discover().await?,
         };
-        transport::receive(addr, &peer.code, out, streams, p).await
+        transport::receive(addr, &peer.code, out, streams, p, |offer| {
+            if accept {
+                return Ok(true);
+            }
+            tokio::task::block_in_place(|| tui::confirm_file(offer))
+        })
+        .await
     })
     .await?;
     if let Some(s) = text {

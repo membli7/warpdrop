@@ -30,6 +30,8 @@ warpdrop send ./photos --port 4444 --streams 4 --chunk-size 1048576
 warpdrop recv 4-cobalt-anvil --addr 192.168.1.10:4444 --out ./incoming
 ```
 
+After pairing, the receiver shows the incoming file or folder name, byte count, and destination. Press Y to accept. Enter, N, Escape, or a 90-second timeout declines the offer before creating files. For an unattended file transfer, pass `--accept` to `warpdrop recv` to authorize that invocation. Existing destination files remain protected.
+
 Use `--no-compress` to skip compression or `--quiet` for status lines on stderr. Piped input also selects plain output. Keep logs private because they can include pairing codes.
 
 ## Resume

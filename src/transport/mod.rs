@@ -426,12 +426,20 @@ pub async fn send(
     Ok(())
 }
 
+pub struct IncomingFileOffer<'a> {
+    pub name: &'a str,
+    pub directory: bool,
+    pub total_bytes: u64,
+    pub destination: PathBuf,
+}
+
 pub async fn receive(
     addr: SocketAddr,
     code: &str,
     out: Option<PathBuf>,
     streams: usize,
     p: Report,
+    confirm: impl FnOnce(IncomingFileOffer<'_>) -> Result<bool>,
 ) -> Result<Option<String>> {
     validate_code(code)?;
     let ep = client(streams)?;
@@ -440,6 +448,18 @@ pub async fn receive(
     let text = if let Some(out) = out {
         let payload = timeout(Duration::from_secs(90), ctl.recv(MANIFEST, MAX_MANIFEST)).await??;
         let m: Arc<Manifest> = Arc::new(serde_json::from_slice(&payload)?);
+        m.validate()?;
+        let root = &m.files[0];
+        let destination = std::path::absolute(&out)?.join(&root.rel_path);
+        if !confirm(IncomingFileOffer {
+            name: &root.rel_path,
+            directory: root.directory,
+            total_bytes: m.total_bytes,
+            destination,
+        })? {
+            conn.close(0u32.into(), b"declined");
+            bail!("transfer declined");
+        }
         let receiver = Receiver::open(out, m.clone()).await?;
         p.send_modify(|v| v.start(&m, receiver.bitmap()));
         ctl.send(BITMAP, receiver.bitmap()).await?;

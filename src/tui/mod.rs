@@ -147,3 +147,43 @@ pub async fn show<T>(
         }
     }
 }
+
+pub fn confirm_file(offer: warpdrop::transport::IncomingFileOffer<'_>) -> Result<bool> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write;
+
+    struct RawMode;
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+        }
+    }
+
+    let kind = if offer.directory { "folder" } else { "file" };
+    eprintln!(
+        "Incoming {kind}: {} ({} bytes)\nDestination: {}",
+        offer.name.escape_debug(),
+        offer.total_bytes,
+        offer.destination.to_string_lossy().escape_debug()
+    );
+    eprintln!("Press Y to accept. Press N, Enter or Escape to decline. Expires in 90 seconds.");
+    io::stderr().flush()?;
+    enable_raw_mode()?;
+    let _restore = RawMode;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !event::poll(remaining)? {
+            return Ok(false);
+        }
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Press {
+                return Ok(matches!(key.code, KeyCode::Char('y' | 'Y'))
+                    && !key
+                        .modifiers
+                        .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT));
+            }
+        }
+    }
+}
