@@ -65,14 +65,23 @@ pub fn wordlist() -> Vec<&'static str> {
 pub fn generate_code() -> String {
     let words = wordlist();
     let mut rng = OsRng;
-    format!("{}-{}-{}", rng.gen_range(1..=9), words[rng.gen_range(0..words.len())], words[rng.gen_range(0..words.len())])
+    format!(
+        "{}-{}-{}",
+        rng.gen_range(1..=9),
+        words[rng.gen_range(0..words.len())],
+        words[rng.gen_range(0..words.len())]
+    )
 }
 
 pub fn validate_code(code: &str) -> Result<(), AuthError> {
     let parts: Vec<_> = code.split('-').collect();
     let words = wordlist();
-    if parts.len() != 3 || parts[0].len() != 1 || !matches!(parts[0].as_bytes()[0], b'1'..=b'9')
-        || !words.contains(&parts[1]) || !words.contains(&parts[2]) {
+    if parts.len() != 3
+        || parts[0].len() != 1
+        || !matches!(parts[0].as_bytes()[0], b'1'..=b'9')
+        || !words.contains(&parts[1])
+        || !words.contains(&parts[2])
+    {
         return Err(AuthError::InvalidCode);
     }
     Ok(())
@@ -106,27 +115,44 @@ impl Pake {
         let password = Scalar::from_hash(hash);
         let secret = loop {
             let scalar = Scalar::random(&mut OsRng);
-            if scalar != Scalar::ZERO { break scalar; }
+            if scalar != Scalar::ZERO {
+                break scalar;
+            }
         };
-        let message = (secret * RISTRETTO_BASEPOINT_POINT + password * role.mask()).compress().to_bytes();
-        Ok(Self { role, secret, password, message })
+        let message = (secret * RISTRETTO_BASEPOINT_POINT + password * role.mask())
+            .compress()
+            .to_bytes();
+        Ok(Self {
+            role,
+            secret,
+            password,
+            message,
+        })
     }
 
-    pub fn message(&self) -> [u8; 32] { self.message }
+    pub fn message(&self) -> [u8; 32] {
+        self.message
+    }
 
     /// Consumes the ephemeral state so a PAKE exchange cannot be reused.
     pub fn finish(self, peer: [u8; 32], ekm: &[u8; 32]) -> Result<Session, AuthError> {
         if peer == self.message {
             return Err(AuthError::InvalidPoint);
         }
-        let point = CompressedRistretto(peer).decompress().ok_or(AuthError::InvalidPoint)?;
+        let point = CompressedRistretto(peer)
+            .decompress()
+            .ok_or(AuthError::InvalidPoint)?;
         let unmasked = point - self.password * self.role.other().mask();
         if point == RistrettoPoint::identity() || unmasked == RistrettoPoint::identity() {
             return Err(AuthError::InvalidPoint);
         }
         let mut shared = (self.secret * unmasked).compress().to_bytes();
         // Bind the ordered public transcript as well as the DH result.
-        let (sender, receiver) = if self.role == Role::Sender { (self.message, peer) } else { (peer, self.message) };
+        let (sender, receiver) = if self.role == Role::Sender {
+            (self.message, peer)
+        } else {
+            (peer, self.message)
+        };
         let mut transcript = Sha256::new();
         transcript.update(b"warpdrop-v1-spake2-transcript");
         transcript.update(sender);
@@ -136,9 +162,14 @@ impl Pake {
         let mut ikm: [u8; 32] = transcript.finalize().into();
         shared.zeroize();
         let mut key = [0; 32];
-        Hkdf::<Sha256>::new(Some(ekm), &ikm).expand(b"warpdrop-v1-key", &mut key).expect("32-byte HKDF output is valid");
+        Hkdf::<Sha256>::new(Some(ekm), &ikm)
+            .expand(b"warpdrop-v1-key", &mut key)
+            .expect("32-byte HKDF output is valid");
         ikm.zeroize();
-        Ok(Session { key, role: self.role })
+        Ok(Session {
+            key,
+            role: self.role,
+        })
     }
 }
 
@@ -155,10 +186,18 @@ impl Session {
         mac.update(label);
         mac.finalize().into_bytes().into()
     }
-    pub fn confirmation(&self) -> [u8; 32] { self.mac(self.role.confirmation_label()) }
+    pub fn confirmation(&self) -> [u8; 32] {
+        self.mac(self.role.confirmation_label())
+    }
     pub fn verify(&self, confirmation: &[u8; 32]) -> Result<(), AuthError> {
-        if bool::from(self.mac(self.role.other().confirmation_label()).ct_eq(confirmation)) { Ok(()) }
-        else { Err(AuthError::Confirmation) }
+        if bool::from(
+            self.mac(self.role.other().confirmation_label())
+                .ct_eq(confirmation),
+        ) {
+            Ok(())
+        } else {
+            Err(AuthError::Confirmation)
+        }
     }
     pub fn sas(&self) -> String {
         let bytes = self.mac(b"warpdrop-v1-sas");
@@ -172,12 +211,16 @@ mod tests {
     fn pair(a: &str, b: &str, ekm_a: [u8; 32], ekm_b: [u8; 32]) -> (Session, Session) {
         let a = Pake::start(Role::Sender, a).unwrap();
         let b = Pake::start(Role::Receiver, b).unwrap();
-        let am = a.message(); let bm = b.message();
+        let am = a.message();
+        let bm = b.message();
         (a.finish(bm, &ekm_a).unwrap(), b.finish(am, &ekm_b).unwrap())
     }
     #[test]
     fn discovery_tag_matches_sha256_prefix() {
-        assert_eq!(discovery_tag("4-cobalt-anvil").unwrap(), [0x32, 0x32, 0x27, 0x25]);
+        assert_eq!(
+            discovery_tag("4-cobalt-anvil").unwrap(),
+            [0x32, 0x32, 0x27, 0x25]
+        );
     }
 
     #[test]
@@ -189,36 +232,49 @@ mod tests {
 
     #[test]
     fn matching_codes() {
-        let (a,b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7;32], [7;32]);
+        let (a, b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7; 32], [7; 32]);
         assert_eq!(a.key, b.key);
         assert_eq!(a.sas(), b.sas());
-        a.verify(&b.confirmation()).unwrap(); b.verify(&a.confirmation()).unwrap();
+        a.verify(&b.confirmation()).unwrap();
+        b.verify(&a.confirmation()).unwrap();
         assert!(a.verify(&a.confirmation()).is_err());
     }
     #[test]
     fn wrong_code_fails() {
-        let (a,b) = pair("4-cobalt-anvil", "5-cobalt-anvil", [7;32], [7;32]);
+        let (a, b) = pair("4-cobalt-anvil", "5-cobalt-anvil", [7; 32], [7; 32]);
         assert!(a.verify(&b.confirmation()).is_err());
         assert!(b.verify(&a.confirmation()).is_err());
     }
     #[test]
     fn tampered_ekm_fails() {
-        let (a,b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7;32], [8;32]);
+        let (a, b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7; 32], [8; 32]);
         assert!(a.verify(&b.confirmation()).is_err());
     }
     #[test]
     fn rejects_invalid_and_identity_points() {
-        for point in [[255;32], [0;32]] {
-            assert!(Pake::start(Role::Sender, "4-cobalt-anvil").unwrap().finish(point, &[7;32]).is_err());
+        for point in [[255; 32], [0; 32]] {
+            assert!(Pake::start(Role::Sender, "4-cobalt-anvil")
+                .unwrap()
+                .finish(point, &[7; 32])
+                .is_err());
         }
     }
     #[test]
     fn words_and_codes() {
         let words = wordlist();
         let unique: std::collections::HashSet<_> = words.iter().collect();
-        assert!(words.len() >= 256); assert_eq!(words.len(), unique.len());
-        for _ in 0..100 { validate_code(&generate_code()).unwrap(); }
-        for code in ["", "0-cobalt-anvil", "4-cobalt", "4-COBALT-anvil", "4-cobalt-anvil-extra"] {
+        assert!(words.len() >= 256);
+        assert_eq!(words.len(), unique.len());
+        for _ in 0..100 {
+            validate_code(&generate_code()).unwrap();
+        }
+        for code in [
+            "",
+            "0-cobalt-anvil",
+            "4-cobalt",
+            "4-COBALT-anvil",
+            "4-cobalt-anvil-extra",
+        ] {
             assert!(validate_code(code).is_err());
         }
     }

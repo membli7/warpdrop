@@ -9,11 +9,15 @@ Do not advance until the current step passes `cargo test`.
 - [x] Ristretto SPAKE2, EKM-salted HKDF, role-separated HMAC and SAS.
 - [x] Tests: matching/wrong codes, tampered EKM, reflected confirmation,
       invalid/identity points, wordlist uniqueness and code validation.
-- [ ] Compile, format and pass `cargo test`.
+- [x] Format and pass `cargo fmt --all -- --check`.
+- [ ] Compile and pass `cargo test`.
 
-On 2026-12-15, rustup reported no installed toolchains. A workspace-local
-stable installation failed downloading from static.rust-lang.org because the
-network/proxy connection was refused (10061). Tests have not run.
+On 2026-12-15, stable Rust and Cargo 1.100.1 were active for x86_64-pc-windows-msvc.
+Cargo parsed the manifest. Offline dependency resolution failed on `anyhow`
+and the session proxy refused access to index.crates.io on retry. A minimal
+Rust executable also failed to link because `link.exe` was unavailable.
+Install MSVC C++ build tools with the Windows SDK and run `cargo test`
+with registry access. No unit tests have run yet.
 
 ## Step 2: pending Step 1 test gate
 
@@ -44,7 +48,7 @@ It does not hide the pairing code. Use an independent random discovery ID
 communicated alongside the password, or change the password entropy design.
 
 The custom PAKE requires independent review/reference vectors. The implemented
-shared-secret derivation hashes the ordered public transcript and DH result
+shared-secret derivation hashes the ordered public transcript, DH result and password scalar
 before the requested EKM-salted HKDF. This protocol choice must be reviewed
 and frozen for interoperability before transport implementation.
 
