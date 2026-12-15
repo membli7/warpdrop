@@ -90,7 +90,7 @@ async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bo
     p.send_modify(|v| v.state = "Waiting for recipient");
     let result = tui::show(
         quiet,
-        &code,
+        Some(&code),
         &location,
         p.clone(),
         transport::send(&ep, &code, data, streams, compress, p),
@@ -113,7 +113,7 @@ async fn get(
         ensure!(io::stdin().is_terminal() && io::stderr().is_terminal(),
             "file receipt needs an interactive terminal; pass --accept to authorize unattended receipt");
     }
-    let text = tui::show(quiet, &peer.code, "receiver", p.clone(), async {
+    let text = tui::show(quiet, None, "receiver", p.clone(), async {
         let addr = match peer.addr {
             Some(a) => a,
             None => transport::discover().await?,

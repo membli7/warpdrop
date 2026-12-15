@@ -25,10 +25,17 @@ impl Drop for Restore {
         let _ = execute!(io::stderr(), Show, LeaveAlternateScreen);
     }
 }
+fn pairing_label(sender_code: Option<&str>) -> String {
+    match sender_code {
+        Some(code) => format!("code {code}"),
+        None => "Receiving with supplied pairing code".to_owned(),
+    }
+}
+
 fn ratio(done: u64, total: u64) -> f64 {
     (done as f64 / total.max(1) as f64).min(1.0)
 }
-fn draw(f: &mut ratatui::Frame<'_>, v: &Progress, code: &str, location: &str, speed: f64) {
+fn draw(f: &mut ratatui::Frame<'_>, v: &Progress, pairing: &str, location: &str, speed: f64) {
     let sections = Layout::vertical([
         Constraint::Length(6),
         Constraint::Length(3),
@@ -36,7 +43,7 @@ fn draw(f: &mut ratatui::Frame<'_>, v: &Progress, code: &str, location: &str, sp
         Constraint::Min(2),
     ])
     .split(f.area());
-    let title=format!("  Pairing code   {code}     SAS  {}\n  Listening      {location}\n  Peer           {}\n  Status         {}",v.sas,v.peer,v.state);
+    let title=format!("  {pairing}     SAS  {}\n  Listening      {location}\n  Peer           {}\n  Status         {}",v.sas,v.peer,v.state);
     f.render_widget(
         Paragraph::new(title).block(Block::bordered().title(" WARPDROP / 01 ")),
         sections[0],
@@ -87,11 +94,12 @@ fn draw(f: &mut ratatui::Frame<'_>, v: &Progress, code: &str, location: &str, sp
 }
 pub async fn show<T>(
     quiet: bool,
-    code: &str,
+    sender_code: Option<&str>,
     location: &str,
     p: Report,
     task: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    let pairing = pairing_label(sender_code);
     let interactive = !quiet && io::stderr().is_terminal() && io::stdin().is_terminal();
     let _restore = if interactive {
         execute!(io::stderr(), EnterAlternateScreen)?;
@@ -102,7 +110,7 @@ pub async fn show<T>(
     let mut term = if interactive {
         Some(Terminal::new(CrosstermBackend::new(io::stderr()))?)
     } else {
-        eprintln!("warpdrop | code {code} | {location}");
+        eprintln!("warpdrop | {pairing} | {location}");
         None
     };
     let mut samples = VecDeque::new();
@@ -122,7 +130,7 @@ pub async fn show<T>(
                 let (start, base) = samples[0];
                 let rate = v.bytes.saturating_sub(base) as f64
                     / now.duration_since(start).as_secs_f64().max(0.001);
-                t.draw(|f| draw(f, &v, code, location, rate))?;
+                t.draw(|f| draw(f, &v, &pairing, location, rate))?;
             } else if v.state != last {
                 eprintln!(
                     "{} | peer {} | SAS {} | {} bytes | {} resumed",
@@ -185,5 +193,17 @@ pub fn confirm_file(offer: warpdrop::transport::IncomingFileOffer<'_>) -> Result
                         .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pairing_label;
+
+    #[test]
+    fn pairing_display_only_identifies_the_sender_code() {
+        let fixture = "4-cobalt-anvil";
+        assert_eq!(pairing_label(Some(fixture)), format!("code {fixture}"));
+        assert!(!pairing_label(None).contains(fixture));
     }
 }
