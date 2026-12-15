@@ -1,0 +1,89 @@
+use clap::{Args, Parser, Subcommand};
+use std::{net::SocketAddr, path::PathBuf};
+
+#[derive(Parser)]
+#[command(version, about = "Transfer files and text over a local network")]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+    #[arg(long, global = true, help = "Show plain status lines on stderr")]
+    pub quiet: bool,
+}
+#[derive(Subcommand)]
+pub enum Command {
+    /// Validate a source and print its content and metadata fingerprint offline
+    Inspect {
+        path: PathBuf,
+        #[arg(long, default_value_t = 1048576)]
+        chunk_size: usize,
+    },
+    /// Offer one file or directory
+    Send {
+        path: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long,default_value_t=4,value_parser=streams)]
+        streams: usize,
+        #[arg(long, default_value_t = 1048576)]
+        chunk_size: usize,
+        #[arg(long)]
+        no_compress: bool,
+        /// Serve an HTTPS link for 15 minutes instead of using QUIC
+        #[arg(long)]
+        web: bool,
+    },
+    /// Receive a file or directory
+    Recv {
+        #[command(flatten)]
+        peer: Peer,
+        #[arg(long, default_value = ".")]
+        out: PathBuf,
+        #[arg(long,default_value_t=4,value_parser=streams)]
+        streams: usize,
+    },
+    /// Transfer UTF-8 text without writing a file
+    Clip {
+        #[command(subcommand)]
+        action: Clip,
+    },
+}
+#[derive(Args)]
+pub struct Peer {
+    pub code: String,
+    /// Skip discovery and dial the sender directly
+    #[arg(long)]
+    pub addr: Option<SocketAddr>,
+}
+#[derive(Subcommand)]
+pub enum Clip {
+    /// Read text from the argument or stdin
+    Send {
+        text: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Write the received text to stdout
+    Recv {
+        #[command(flatten)]
+        peer: Peer,
+    },
+}
+fn streams(s: &str) -> Result<usize, String> {
+    s.parse::<usize>()
+        .ok()
+        .filter(|v| (1..=32).contains(v))
+        .ok_or_else(|| "use 1 to 32 streams".to_owned())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arguments() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+        assert!(Cli::try_parse_from(["warpdrop", "send", "folder", "--streams", "0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["warpdrop", "clip", "recv", "4-cobalt-anvil", "--quiet"]).is_ok()
+        );
+    }
+}

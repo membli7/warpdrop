@@ -1,0 +1,52 @@
+// Exercise the embedded JS without external browser packages or a live server.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {runInNewContext} from 'node:vm';
+const html=readFileSync(new URL('../src/web/index.html',import.meta.url),'utf8');
+const code=html.match(/<script>([\s\S]+?)<\/script>/)[1];
+
+class Element {
+  children=[];
+  classList={add(){}, remove(){}};
+  append(...nodes){this.children.push(...nodes)}
+  set innerHTML(value){throw Error('Unsafe markup insertion')}
+}
+
+async function render(files,ok=true){
+  const nodes=Object.fromEntries(Array.from(html.matchAll(/id="(\w+)"/g),m=>[m[1],new Element()]));
+  const requests=[];
+  const document={getElementById:id=>nodes[id],createElement:()=>new Element()};
+  const fetch=async(url,options)=>{
+    requests.push({url,method:options?.method??'GET'});
+    return {ok,json:async()=>files};
+  };
+  runInNewContext(code,{document,fetch,location:{search:'?t=fixture'}},{timeout:1000});
+  await new Promise(resolve=>setImmediate(resolve));
+  return {nodes,requests};
+}
+
+test('Untrusted names are plain text and folder indexes are preserved',async()=>{
+  const name='photos/<img onerror=alert(1)>.jpg';
+  const {nodes}=await render([{dir:true},{name,size:42}]);
+  assert.equal(nodes.count.textContent,'1 file');
+  assert.equal(nodes.zip.href,'/archive?t=fixture');
+  const row=nodes.list.children[0];
+  assert.equal(row.children[0].textContent,name);
+  assert.equal(row.children[1].href,'/file/1?t=fixture');
+});
+test('Single item hides archive and invalid sessions fail closed',async()=>{
+  assert.equal((await render([{name:'notes.txt',size:0}])).nodes.zip.hidden,true);
+  const {nodes}=await render([],false);
+  assert.equal(nodes.count.textContent,'Session unavailable');
+  assert.equal(nodes.list.children.length,0);
+});
+test('Uploads encode names and reject files above the size limit',async()=>{
+  const {nodes,requests}=await render([]);
+  await nodes.picker.onchange({target:{files:[{name:'one & two.txt',size:40}]}});
+  assert.equal(requests[1].url,'/upload?t=fixture&name=one%20%26%20two.txt');
+  assert.equal(requests[1].method,'POST');
+  await nodes.picker.onchange({target:{files:[{name:'large',size:33554433}]}});
+  assert.equal(requests.length,2);
+  assert.match(nodes.status.textContent,/Could not send/);
+});

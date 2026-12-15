@@ -1,0 +1,113 @@
+mod cli;
+mod tui;
+
+use anyhow::{ensure, Result};
+use clap::Parser;
+use cli::{Cli, Clip, Command, Peer};
+use std::{
+    io::{self, Read, Write},
+    path::PathBuf,
+    sync::Arc,
+};
+use warpdrop::{
+    chunker::Source,
+    crypto::{generate_code, validate_code},
+    transport::{self, Offer, MAX_CLIP},
+    web,
+};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("cannot install ring"))?;
+    let args = Cli::parse();
+    let quiet = args.quiet;
+    match args.command {
+        Command::Inspect { path, chunk_size } => {
+            let src = Source::build(path, chunk_size).await?;
+            let m = &src.manifest;
+            let files = m.files.iter().filter(|f| !f.directory).count();
+            println!("Transfer ID  {}\nFiles        {files}\nDirectories  {}\nBytes        {}\nChunks       {}",
+                m.transfer_id, m.files.len() - files, m.total_bytes, m.chunks.len());
+            Ok(())
+        }
+        Command::Send {
+            path,
+            port,
+            streams,
+            chunk_size,
+            no_compress,
+            web: browser,
+        } => {
+            eprintln!("Hashing files...");
+            let src = Arc::new(Source::build(path, chunk_size).await?);
+            if browser {
+                return web::serve(src, port).await;
+            }
+            offer(Offer::Files(src), port, streams, !no_compress, quiet).await
+        }
+        Command::Recv { peer, out, streams } => get(peer, Some(out), streams, quiet).await,
+        Command::Clip {
+            action: Clip::Send { text, port },
+        } => {
+            let text = match text {
+                Some(s) => s,
+                None => {
+                    let mut s = String::new();
+                    io::stdin()
+                        .take(MAX_CLIP as u64 + 1)
+                        .read_to_string(&mut s)?;
+                    s
+                }
+            };
+            ensure!(text.len() <= MAX_CLIP, "maximum text size is 8 MiB");
+            offer(Offer::Text(text), port, 1, false, quiet).await
+        }
+        Command::Clip {
+            action: Clip::Recv { peer },
+        } => get(peer, None, 1, quiet).await,
+    }
+}
+async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bool) -> Result<()> {
+    let ep = transport::listen(port)?;
+    let port = ep.local_addr()?.port();
+    let _ad = transport::advertise(port)
+        .map_err(|err| eprintln!("Discovery unavailable ({err}). Use --addr."));
+    let location = format!(
+        "{}:{port}",
+        web::lan_ip()
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| "0.0.0.0".into())
+    );
+    let code = generate_code();
+    let p = transport::report();
+    p.send_modify(|v| v.state = "Waiting for recipient");
+    let result = tui::show(
+        quiet,
+        &code,
+        &location,
+        p.clone(),
+        transport::send(&ep, &code, data, streams, compress, p),
+    )
+    .await;
+    ep.close(0u32.into(), b"finished");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ep.wait_idle()).await;
+    result
+}
+async fn get(peer: Peer, out: Option<PathBuf>, streams: usize, quiet: bool) -> Result<()> {
+    validate_code(&peer.code)?;
+    let p = transport::report();
+    let text = tui::show(quiet, &peer.code, "receiver", p.clone(), async {
+        let addr = match peer.addr {
+            Some(a) => a,
+            None => transport::discover().await?,
+        };
+        transport::receive(addr, &peer.code, out, streams, p).await
+    })
+    .await?;
+    if let Some(s) = text {
+        io::stdout().lock().write_all(s.as_bytes())?;
+    }
+    Ok(())
+}

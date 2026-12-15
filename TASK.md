@@ -1,59 +1,31 @@
-# Warpdrop implementation gates
+# Warpdrop release checklist
 
-Do not advance until the current step passes `cargo test`.
+## 1.0.0-rc.1 on 2026-12-16
 
-## Step 1: implemented, verification blocked
+The user approved continuing implementation and local commits despite blocked compilation. Keep all changes local. No sync or push. Source completion and verified behavior are tracked separately.
 
-- [x] Rust 2021 library scaffold and embedded wordlist.
-- [x] Code generation/validation and requested discovery tag.
-- [x] Ristretto SPAKE2, EKM-salted HKDF, role-separated HMAC and SAS.
-- [x] Tests: matching/wrong codes, tampered EKM, reflected confirmation,
-      invalid/identity points, wordlist uniqueness and code validation.
-- [x] Format and pass `cargo fmt --all -- --check`.
-- [ ] Compile and pass `cargo test`.
+| Stage | Source present | Verification |
+| --- | --- | --- |
+| 1. Pairing and crypto | Yes | Seven tests passed in the earlier Step 1 build and passed on rerun of that same executable. |
+| 2. Manifest, compression, storage, resume | Yes | Rust tests written. Compilation blocked. |
+| 3. QUIC, discovery, channel binding, worker pool | Yes | Loopback, wrong-code and 50 MiB interruption tests written. Execution blocked. |
+| 4. CLI, TUI, UTF-8 text and HTTPS | Yes | Three standalone JavaScript tests passed. Chrome displayed sample names, sizes, and links from a loopback fixture. Rust handlers and CLI tests blocked. |
 
-On 2026-12-16, stable Rust and Cargo 1.100.1 were active for x86_64-pc-windows-msvc.
-A minimal Rust executable linked successfully after the Build Tools installation.
-Offline dependency resolution failed on `anyhow` and the session proxy refused
-access to index.crates.io on retry. Run `cargo test` with registry access.
-No unit tests have run yet.
+## Verification record
 
-## Step 2: pending Step 1 test gate
+- [x] Stable Rust installed and minimal MSVC linker probe passed.
+- [x] cargo fetch --locked --offline succeeded. Checked SHA-256 for all 225 registry archives against Cargo.lock.
+- [x] cargo fmt --all -- --check passed.
+- [x] node tests/web-ui.test.mjs passed three tests. The separate process mode of node --test returned EPERM.
+- [x] Developer security review recorded in SECURITY.md.
+- [ ] cargo test --locked --offline --no-fail-fast and --all-targets. Windows Smart App Control blocked cpufeatures build_script_build.exe with OS error 4551.
+- [ ] cargo clippy --locked --offline --all-targets -- -D warnings. Same dependency block.
+- [ ] cargo build --release --locked --offline. Windows blocked proc-macro2 and parking_lot_core build programs.
+- [ ] Run cargo audit against a current advisory database. The audit subcommand is absent.
+- [ ] Run on approved development hosts for all three target systems. Resolve all compiler, test and lint failures before tagging a stable release.
+- [ ] Independent PAKE review and reference vectors. Validate controller cancellation, resume, mDNS, wrong-code behavior and signed executable distribution on real hosts.
+- [ ] Confirm certificate fingerprints and ZIP/upload behavior with a phone. Browser fixture checks do not exercise the Rust server.
 
-- [ ] Deterministic manifest/walker, permissions, empty files/directories.
-- [ ] Portable traversal rejection and symlink containment.
-- [ ] BLAKE3 chunk/file hashing, adaptive zstd and positioned writes.
-- [ ] Durable atomic resume state and revalidation of existing disk chunks.
-- [ ] Round-trip, traversal, corruption and resume tests pass.
+## Local handoff
 
-## Step 3: pending Step 2 test gate
-
-- [ ] Quinn TLS, ephemeral P-256 certificates and ring startup initialization.
-- [ ] Stream 0 PAKE with EKM, authentication failure close and timeouts.
-- [ ] Bounded framing, parallel workers, chunk ACK/retry, mDNS.
-- [ ] 50 MB interrupted-transfer integration test with resume and final hashes.
-
-## Step 4: pending Step 3 test gate
-
-- [ ] CLI send/recv/clip, in-memory clipboard payloads.
-- [ ] TUI metrics, terminal restoration and quiet/non-TTY fallback.
-- [ ] HTTPS token authorization, QR, embedded UI, ZIP downloads and uploads.
-- [ ] Handler tests, clippy with warnings denied, tests and release build.
-
-## Security review required before release
-
-The requested public hash of a short code is an offline dictionary oracle.
-It does not hide the pairing code. Use an independent random discovery ID
-communicated alongside the password, or change the password entropy design.
-
-The custom PAKE requires independent review/reference vectors. The implemented
-shared-secret derivation hashes the ordered public transcript, DH result and password scalar
-before the requested EKM-salted HKDF. This protocol choice must be reviewed
-and frozen for interoperability before transport implementation.
-
-Self-signed browser HTTPS plus a bearer URL does not provide the CLI's
-PAKE-authenticated trust model. Define certificate verification or authenticated
-browser key exchange before claiming equivalent browser E2EE.
-
-This is an unverified library foundation, not a working transfer application
-or a production-ready binary.
+The checked-out repository's Git metadata is read-only to this session. The working files remain in place. A separate local Git snapshot can carry a commit based on 6f8a3e8 without modifying the protected index or contacting a remote. Inspect the bundle in a clean local clone before integrating it into a branch with uncommitted changes.

@@ -1,0 +1,551 @@
+//! Blocking filesystem operations run on Tokio's blocking pool. Use a private
+//! destination directory with no concurrent local writers.
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+use tokio::task::spawn_blocking;
+
+pub const MAX_CHUNK: usize = 16 << 20;
+type Digest = [u8; 32];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub rel_path: String,
+    pub size: u64,
+    pub mode: u32,
+    pub directory: bool,
+    pub hash: Digest,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Chunk {
+    pub file: usize,
+    pub offset: u64,
+    pub len: usize,
+    pub hash: Digest,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    pub transfer_id: String,
+    pub total_bytes: u64,
+    pub chunk_size: usize,
+    pub files: Vec<Entry>,
+    pub chunks: Vec<Chunk>,
+}
+
+pub fn sanitize(name: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 4096
+            && name.split('/').count() <= 128
+            && !name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+            && !name.chars().any(char::is_control),
+        "invalid path"
+    );
+    for part in name.split('/') {
+        let base = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        ensure!(
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && part.len() <= 255
+                && matches!(
+                    Path::new(part).components().next(),
+                    Some(Component::Normal(_))
+                ),
+            "unsafe component"
+        );
+        ensure!(
+            !matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !((base.starts_with("COM") || base.starts_with("LPT"))
+                && base.chars().count() == 4
+                && base.ends_with([
+                    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '\u{b9}', '\u{b2}', '\u{b3}'
+                ]))
+                && !part.to_ascii_lowercase().starts_with(".warpdrop-"),
+            "reserved path"
+        );
+    }
+    Ok(())
+}
+
+fn regular(meta: &fs::Metadata) -> Result<()> {
+    ensure!(
+        !meta.is_symlink() && (meta.is_dir() || meta.is_file()),
+        "symlink or special file"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "reparse point");
+    }
+    Ok(())
+}
+
+pub(crate) fn checked(root: &Path, name: &str) -> Result<PathBuf> {
+    sanitize(name)?;
+    let mut path = root.to_owned();
+    for part in name.split('/') {
+        path.push(part);
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                regular(&meta)?;
+                ensure!(path.canonicalize()?.starts_with(root), "path escaped root");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(path)
+}
+
+fn mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.permissions().readonly() {
+            0o555
+        } else if meta.is_dir() {
+            0o755
+        } else {
+            0o644
+        }
+    }
+}
+
+fn walk(root: &Path, name: String, paths: &mut Vec<String>) -> Result<()> {
+    sanitize(&name)?;
+    let path = root.join(&name);
+    let meta = path.symlink_metadata()?;
+    regular(&meta)?;
+    if meta.is_dir() {
+        for item in fs::read_dir(path)? {
+            let file = item?.file_name();
+            walk(
+                root,
+                format!("{name}/{}", file.to_str().context("non UTF-8 name")?),
+                paths,
+            )?;
+        }
+    }
+    ensure!(paths.len() < 100_000, "too many files");
+    paths.push(name);
+    Ok(())
+}
+
+impl Manifest {
+    fn id(&self) -> Result<String> {
+        Ok(blake3::hash(&serde_json::to_vec(&(
+            self.total_bytes,
+            self.chunk_size,
+            &self.files,
+            &self.chunks,
+        ))?)
+        .to_hex()
+        .to_string())
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=MAX_CHUNK).contains(&self.chunk_size)
+                && !self.files.is_empty()
+                && self.files.len() <= 100_000
+                && self.chunks.len() <= 250_000,
+            "invalid manifest dimensions"
+        );
+        let mut names = HashSet::new();
+        let mut dirs = HashSet::new();
+        let mut chunks = self.chunks.iter();
+        let mut total = 0u64;
+        for (i, file) in self.files.iter().enumerate() {
+            let name = file.rel_path.as_str();
+            sanitize(name)?;
+            ensure!(
+                names.insert(name.to_lowercase()) && file.mode <= 0o777,
+                "duplicate name or invalid permissions"
+            );
+            if let Some((parent, _)) = name.rsplit_once('/') {
+                ensure!(dirs.contains(parent), "missing parent");
+            } else {
+                ensure!(i == 0, "multiple transfer roots");
+            }
+            if file.directory {
+                ensure!(file.size == 0 && file.hash == [0; 32], "invalid directory");
+                dirs.insert(name);
+            }
+            total = total.checked_add(file.size).context("size overflow")?;
+            let mut offset = 0;
+            while offset < file.size {
+                let c = chunks.next().context("missing chunk")?;
+                ensure!(
+                    c.file == i
+                        && c.offset == offset
+                        && c.len as u64 == (file.size - offset).min(self.chunk_size as u64),
+                    "invalid chunk layout"
+                );
+                offset += c.len as u64;
+            }
+        }
+        ensure!(
+            chunks.next().is_none()
+                && total == self.total_bytes
+                && self.transfer_id == self.id()?,
+            "manifest mismatch"
+        );
+        Ok(())
+    }
+}
+
+pub struct Source {
+    pub root: PathBuf,
+    pub manifest: Arc<Manifest>,
+}
+impl Source {
+    pub async fn build(path: PathBuf, chunk_size: usize) -> Result<Self> {
+        spawn_blocking(move || {
+            ensure!((1..=MAX_CHUNK).contains(&chunk_size), "invalid chunk size");
+            regular(&path.symlink_metadata()?)?;
+            let path = path.canonicalize()?;
+            let root = path
+                .parent()
+                .context("cannot send filesystem root")?
+                .to_owned();
+            let mut paths = vec![];
+            walk(
+                &root,
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .context("invalid name")?
+                    .to_owned(),
+                &mut paths,
+            )?;
+            paths.sort();
+            let mut m = Manifest {
+                transfer_id: String::new(),
+                total_bytes: 0,
+                chunk_size,
+                files: vec![],
+                chunks: vec![],
+            };
+            let mut buffer = vec![0; chunk_size];
+            for rel_path in paths {
+                let path = checked(&root, &rel_path)?;
+                let meta = path.metadata()?;
+                let mut entry = Entry {
+                    rel_path,
+                    mode: mode(&meta),
+                    directory: meta.is_dir(),
+                    hash: [0; 32],
+                    size: 0,
+                };
+                if !entry.directory {
+                    let mut file = File::open(path)?;
+                    let mut h = blake3::Hasher::new();
+                    while entry.size < meta.len() {
+                        let len = (meta.len() - entry.size).min(chunk_size as u64) as usize;
+                        let data = &mut buffer[..len];
+                        file.read_exact(data)?;
+                        h.update(data);
+                        ensure!(
+                            m.chunks.len() < 250_000,
+                            "too many chunks, increase chunk size"
+                        );
+                        m.chunks.push(Chunk {
+                            file: m.files.len(),
+                            offset: entry.size,
+                            len,
+                            hash: *blake3::hash(data).as_bytes(),
+                        });
+                        entry.size += len as u64;
+                    }
+                    entry.hash = *h.finalize().as_bytes();
+                    m.total_bytes = m
+                        .total_bytes
+                        .checked_add(entry.size)
+                        .context("size overflow")?;
+                }
+                m.files.push(entry);
+            }
+            m.transfer_id = m.id()?;
+            m.validate()?;
+            Ok(Self {
+                root,
+                manifest: Arc::new(m),
+            })
+        })
+        .await?
+    }
+
+    pub async fn read(&self, index: usize, compress: bool) -> Result<(bool, Vec<u8>)> {
+        let m = self.manifest.clone();
+        let root = self.root.clone();
+        spawn_blocking(move || {
+            let c = m.chunks.get(index).context("bad index")?;
+            let path = checked(&root, &m.files[c.file].rel_path)?;
+            let raw = read_at(&path, c)?;
+            ensure!(valid(&raw, c), "source changed");
+            if compress {
+                let packed = zstd::bulk::compress(&raw, 3)?;
+                if packed.len() < raw.len() {
+                    return Ok((true, packed));
+                }
+            }
+            Ok((false, raw))
+        })
+        .await?
+    }
+}
+
+fn read_at(path: &Path, c: &Chunk) -> Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(c.offset))?;
+    let mut data = vec![0; c.len];
+    f.read_exact(&mut data)?;
+    Ok(data)
+}
+fn valid(data: &[u8], c: &Chunk) -> bool {
+    data.len() == c.len && blake3::hash(data).as_bytes() == &c.hash
+}
+
+// The checkpoint is a 32-byte manifest digest followed by an LSB-first bitmap.
+// A checkpoint never authorizes writes to existing final files.
+pub struct Receiver {
+    root: PathBuf,
+    state: PathBuf,
+    staging: PathBuf,
+    manifest: Arc<Manifest>,
+    bits: Vec<u8>,
+    digest: Digest,
+    dirty: usize,
+}
+fn marked(bits: &[u8], i: usize) -> bool {
+    bits[i / 8] & (1 << (i % 8)) != 0
+}
+
+impl Receiver {
+    pub fn bitmap(&self) -> &[u8] {
+        &self.bits
+    }
+    pub fn has(&self, index: usize) -> bool {
+        index < self.manifest.chunks.len() && marked(&self.bits, index)
+    }
+    pub async fn open(out: PathBuf, manifest: Arc<Manifest>) -> Result<Self> {
+        spawn_blocking(move || {
+            manifest.validate()?;
+            fs::create_dir_all(&out)?;
+            let root = out.canonicalize()?;
+            let state = root.join(format!(".warpdrop-{}.state", manifest.transfer_id));
+            let staging = root.join(format!(".warpdrop-{}.part", manifest.transfer_id));
+            let digest = *blake3::hash(&serde_json::to_vec(&*manifest)?).as_bytes();
+            let mut bits = vec![0; manifest.chunks.len().div_ceil(8)];
+            let resume = state.try_exists()?;
+            if resume {
+                let meta = state.symlink_metadata()?;
+                regular(&meta)?;
+                ensure!(meta.len() == 32 + bits.len() as u64, "invalid state size");
+                let data = fs::read(&state)?;
+                ensure!(
+                    data.get(..32) == Some(digest.as_slice()) && data.len() == 32 + bits.len(),
+                    "wrong checkpoint"
+                );
+                bits.copy_from_slice(&data[32..]);
+            } else {
+                for e in &manifest.files {
+                    ensure!(
+                        !checked(&root, &e.rel_path)?.try_exists()?,
+                        "destination already exists"
+                    );
+                }
+                fs::create_dir(&staging)?;
+                save(&state, &digest, &bits)?;
+            }
+            regular(&staging.symlink_metadata()?)?;
+            ensure!(staging.is_dir(), "invalid staging path");
+            for (i, e) in manifest.files.iter().enumerate() {
+                let dst = checked(&root, &e.rel_path)?;
+                if e.directory {
+                    fs::create_dir_all(dst)?;
+                    continue;
+                }
+                if dst.try_exists()? {
+                    ensure!(
+                        resume && matches_file(&dst, e)?,
+                        "destination exists: {}",
+                        e.rel_path
+                    );
+                    continue;
+                }
+                let part = staging.join(i.to_string());
+                if resume && part.try_exists()? {
+                    regular(&part.symlink_metadata()?)?;
+                    ensure!(part.is_file(), "invalid partial file");
+                } else {
+                    File::create_new(part)?.set_len(e.size)?;
+                }
+            }
+            for (i, c) in manifest.chunks.iter().enumerate() {
+                if marked(&bits, i) {
+                    let path = staging.join(c.file.to_string());
+                    if path.try_exists()? && !read_at(&path, c).is_ok_and(|data| valid(&data, c)) {
+                        bits[i / 8] &= !(1 << (i % 8));
+                    }
+                }
+            }
+            let receiver = Self {
+                root,
+                state,
+                staging,
+                manifest,
+                bits,
+                digest,
+                dirty: 0,
+            };
+            receiver.persist()?;
+            Ok(receiver)
+        })
+        .await?
+    }
+    fn persist(&self) -> Result<()> {
+        save(&self.state, &self.digest, &self.bits)
+    }
+    pub async fn checkpoint(&mut self) -> Result<()> {
+        let (path, digest, bits) = (self.state.clone(), self.digest, self.bits.clone());
+        spawn_blocking(move || save(&path, &digest, &bits)).await??;
+        self.dirty = 0;
+        Ok(())
+    }
+    pub async fn write(&mut self, index: usize, compressed: bool, bytes: Vec<u8>) -> Result<bool> {
+        let c = self
+            .manifest
+            .chunks
+            .get(index)
+            .context("bad chunk index")?
+            .clone();
+        if self.has(index) {
+            return Ok(true);
+        }
+        let path = self.staging.join(c.file.to_string());
+        let ok = spawn_blocking(move || -> Result<bool> {
+            if bytes.len() > c.len {
+                return Ok(false);
+            }
+            let data = if compressed {
+                let Ok(data) = zstd::bulk::decompress(&bytes, c.len) else {
+                    return Ok(false);
+                };
+                data
+            } else {
+                bytes
+            };
+            if !valid(&data, &c) {
+                return Ok(false);
+            }
+            regular(&path.symlink_metadata()?)?;
+            let mut f = OpenOptions::new().write(true).open(path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    f.metadata()?.nlink() == 1,
+                    "refusing hard-linked staging file"
+                );
+            }
+            f.seek(SeekFrom::Start(c.offset))?;
+            f.write_all(&data)?;
+            f.sync_data()?;
+            Ok(true)
+        })
+        .await??;
+        if ok {
+            self.bits[index / 8] |= 1 << (index % 8);
+            self.dirty += 1;
+            if self.dirty >= 8 {
+                self.checkpoint().await?;
+            }
+        }
+        Ok(ok)
+    }
+    pub async fn finish(mut self) -> Result<()> {
+        self.checkpoint().await?;
+        spawn_blocking(move || {
+            ensure!(
+                (0..self.manifest.chunks.len()).all(|i| self.has(i)),
+                "incomplete transfer"
+            );
+            for (i, e) in self.manifest.files.iter().enumerate() {
+                if e.directory {
+                    continue;
+                }
+                let part = self.staging.join(i.to_string());
+                let dst = checked(&self.root, &e.rel_path)?;
+                if part.try_exists()? {
+                    regular(&part.symlink_metadata()?)?;
+                    ensure!(matches_file(&part, e)?, "whole file hash mismatch");
+                    // Hard-link publication cannot replace an unrelated destination.
+                    if !dst.try_exists()? {
+                        fs::hard_link(&part, &dst)?;
+                    }
+                    ensure!(matches_file(&dst, e)?, "destination changed");
+                    fs::remove_file(part)?;
+                } else {
+                    ensure!(matches_file(&dst, e)?, "published file changed");
+                }
+            }
+            for e in self.manifest.files.iter().rev() {
+                let path = checked(&self.root, &e.rel_path)?;
+                let mut perms = path.metadata()?.permissions();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    perms.set_mode(e.mode);
+                }
+                #[cfg(not(unix))]
+                perms.set_readonly(e.mode & 0o200 == 0);
+                fs::set_permissions(path, perms)?;
+            }
+            fs::remove_file(&self.state)?;
+            fs::remove_dir(&self.staging)?;
+            Ok(())
+        })
+        .await?
+    }
+}
+
+fn matches_file(path: &Path, entry: &Entry) -> Result<bool> {
+    let mut f = File::open(path)?;
+    if f.metadata()?.len() != entry.size {
+        return Ok(false);
+    }
+    let mut h = blake3::Hasher::new();
+    std::io::copy(&mut f, &mut h)?;
+    Ok(h.finalize().as_bytes() == &entry.hash)
+}
+
+fn save(path: &Path, digest: &Digest, bits: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("tmp-{:032x}", rand::random::<u128>()));
+    let mut f = File::create_new(&tmp)?;
+    f.write_all(digest)?;
+    f.write_all(bits)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    File::open(path.parent().context("no parent")?)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

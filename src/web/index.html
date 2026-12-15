@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Warpdrop | Local transfer</title>
+<style>
+:root{color-scheme:light dark;--paper:#f6f8f6;--ink:#152b29;--panel:white;--line:#dbe4e0;--muted:#48645e;--mint:#97efc6}
+@media(prefers-color-scheme:dark){:root{--paper:#0d1617;--ink:#edfaf4;--panel:#152224;--line:#304343;--muted:#a1bbb4}}
+*{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:16px/1.5 system-ui;margin:0 auto;padding:clamp(18px,5vw,48px);max-width:800px}
+header,.row,.bar{display:flex;align-items:center;justify-content:space-between;gap:14px}
+header{font-weight:750;font-size:22px;letter-spacing:-1px}small,p{color:var(--muted);font-size:14px;letter-spacing:0;font-weight:400}
+h1{font-size:clamp(32px,6vw,52px);letter-spacing:-.05em;line-height:1.1;margin:52px 0 14px}
+section{border-radius:20px;border:1px solid var(--line);background:var(--panel);overflow:hidden;margin-top:22px}
+.row,.bar{padding:18px}.row{border-top:1px solid var(--line)}span{overflow-wrap:anywhere}
+a,label{cursor:pointer;color:inherit;text-decoration:underline;text-underline-offset:4px;flex-shrink:0}
+.bar a{border-radius:30px;background:var(--mint);color:#10342b;font-weight:650;text-decoration:none;padding:10px 16px}
+#drop{display:block;border:2px dashed var(--line);border-radius:20px;text-align:center;padding:28px 10px;margin-top:24px}
+#drop.over{border-color:#38aa88}input{width:100%;margin-top:12px}footer{margin-top:30px}strong{font-weight:650}
+</style>
+<header>warpdrop <small>Local HTTPS session</small></header>
+<main><h1>Shared with you</h1><p>Keep the sender connected until your downloads finish.</p>
+<section><div class="bar"><strong id="count">Loading files...</strong><a id="zip" hidden>Get ZIP</a></div><div id="list"></div></section>
+<label id="drop">Drop files here or choose from this device<input id="picker" type="file" multiple></label>
+<p>Uploads go to the sender's inbox. Up to 32 MiB per file.</p>
+<p id="status" role="status" aria-live="polite"></p></main>
+<footer><small>Keep this link private. Anyone with it can access the session.</small></footer>
+<script>
+const $=id=>document.getElementById(id),query=location.search;
+const url=path=>path+query;
+async function load(){
+ const res=await fetch(url('/files'));if(!res.ok)throw Error();
+ const files=await res.json(),n=files.filter(f=>!f.dir).length;
+ $('count').textContent=n+' file'+(n===1?'':'s');
+ $('zip').href=url('/archive');$('zip').hidden=!files.some(f=>f.dir);
+ files.forEach((f,i)=>{
+ if(f.dir)return;
+ const row=document.createElement('div'),name=document.createElement('span'),size=document.createElement('small'),link=document.createElement('a');
+ row.className='row';name.textContent=f.name;size.textContent=f.size.toLocaleString()+' bytes';
+ name.append(document.createElement('br'),size);link.href=url('/file/'+i);link.textContent='Download';row.append(name,link);$('list').append(row);
+ });
+}
+load().catch(()=>$('count').textContent='Session unavailable');
+async function upload(files){
+ for(const file of Array.from(files)){
+ $('status').textContent='Sending '+file.name;
+ try{if(file.size>33554432)throw Error();
+ const res=await fetch(url('/upload')+'&name='+encodeURIComponent(file.name),{method:'POST',body:file});
+ if(!res.ok)throw Error();
+ $('status').textContent='Sent '+file.name;
+ }catch{$('status').textContent='Could not send '+file.name;break}
+ }
+}
+$('picker').onchange=e=>upload(e.target.files);
+$('drop').ondragover=e=>{e.preventDefault();$('drop').classList.add('over')};
+$('drop').ondragleave=()=>$('drop').classList.remove('over');
+$('drop').ondrop=e=>{e.preventDefault();$('drop').classList.remove('over');upload(e.dataTransfer.files)};
+</script></html>
