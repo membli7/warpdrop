@@ -1,0 +1,209 @@
+//! Versioned Ristretto SPAKE2 construction with role-separated confirmation.
+//!
+//! This custom protocol needs independent cryptographic review before deployment.
+//! The requested public code hash is an offline dictionary oracle; it MUST NOT
+//! be treated as hiding a short pairing code.
+use curve25519_dalek::{
+    constants::RISTRETTO_BASEPOINT_POINT,
+    ristretto::{CompressedRistretto, RistrettoPoint},
+    scalar::Scalar,
+    traits::Identity,
+};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use rand::{rngs::OsRng, Rng};
+use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthError {
+    #[error("invalid pairing code")]
+    InvalidCode,
+    #[error("invalid PAKE point")]
+    InvalidPoint,
+    #[error("authentication failed: code or TLS channel binding mismatch")]
+    Confirmation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Sender,
+    Receiver,
+}
+
+impl Role {
+    fn mask(self) -> RistrettoPoint {
+        let label: &[u8] = match self {
+            Self::Sender => b"warpdrop-v1-spake2-M",
+            Self::Receiver => b"warpdrop-v1-spake2-N",
+        };
+        // Hash to a point, never to a scalar times the generator: nobody may
+        // know the masks' discrete logarithms.
+        RistrettoPoint::hash_from_bytes::<Sha512>(label)
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Sender => Self::Receiver,
+            Self::Receiver => Self::Sender,
+        }
+    }
+
+    fn confirmation_label(self) -> &'static [u8] {
+        match self {
+            Self::Sender => b"confirm-sender",
+            Self::Receiver => b"confirm-receiver",
+        }
+    }
+}
+
+pub fn wordlist() -> Vec<&'static str> {
+    include_str!("words.txt").split_whitespace().collect()
+}
+
+pub fn generate_code() -> String {
+    let words = wordlist();
+    let mut rng = OsRng;
+    format!("{}-{}-{}", rng.gen_range(1..=9), words[rng.gen_range(0..words.len())], words[rng.gen_range(0..words.len())])
+}
+
+pub fn validate_code(code: &str) -> Result<(), AuthError> {
+    let parts: Vec<_> = code.split('-').collect();
+    let words = wordlist();
+    if parts.len() != 3 || parts[0].len() != 1 || !matches!(parts[0].as_bytes()[0], b'1'..=b'9')
+        || !words.contains(&parts[1]) || !words.contains(&parts[2]) {
+        return Err(AuthError::InvalidCode);
+    }
+    Ok(())
+}
+
+/// Compatibility with the requested discovery scheme. Leaks a dictionary oracle.
+pub fn discovery_tag(code: &str) -> Result<[u8; 4], AuthError> {
+    validate_code(code)?;
+    let mut hash = Sha256::new();
+    hash.update(b"warpdrop-tag:");
+    hash.update(code.as_bytes());
+    let digest = hash.finalize();
+    Ok([digest[0], digest[1], digest[2], digest[3]])
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct Pake {
+    #[zeroize(skip)]
+    role: Role,
+    secret: Scalar,
+    password: Scalar,
+    message: [u8; 32],
+}
+
+impl Pake {
+    pub fn start(role: Role, code: &str) -> Result<Self, AuthError> {
+        validate_code(code)?;
+        let mut hash = Sha512::new();
+        hash.update(b"warpdrop-v1-password:");
+        hash.update(code.as_bytes());
+        let password = Scalar::from_hash(hash);
+        let secret = loop {
+            let scalar = Scalar::random(&mut OsRng);
+            if scalar != Scalar::ZERO { break scalar; }
+        };
+        let message = (secret * RISTRETTO_BASEPOINT_POINT + password * role.mask()).compress().to_bytes();
+        Ok(Self { role, secret, password, message })
+    }
+
+    pub fn message(&self) -> [u8; 32] { self.message }
+
+    /// Consumes the ephemeral state so a PAKE exchange cannot be reused.
+    pub fn finish(self, peer: [u8; 32], ekm: &[u8; 32]) -> Result<Session, AuthError> {
+        let point = CompressedRistretto(peer).decompress().ok_or(AuthError::InvalidPoint)?;
+        let unmasked = point - self.password * self.role.other().mask();
+        if point == RistrettoPoint::identity() || unmasked == RistrettoPoint::identity() {
+            return Err(AuthError::InvalidPoint);
+        }
+        let mut shared = (self.secret * unmasked).compress().to_bytes();
+        // Bind the ordered public transcript as well as the DH result.
+        let (sender, receiver) = if self.role == Role::Sender { (self.message, peer) } else { (peer, self.message) };
+        let mut transcript = Sha256::new();
+        transcript.update(b"warpdrop-v1-spake2-transcript");
+        transcript.update(sender);
+        transcript.update(receiver);
+        transcript.update(shared);
+        let mut ikm: [u8; 32] = transcript.finalize().into();
+        shared.zeroize();
+        let mut key = [0; 32];
+        Hkdf::<Sha256>::new(Some(ekm), &ikm).expand(b"warpdrop-v1-key", &mut key).expect("32-byte HKDF output is valid");
+        ikm.zeroize();
+        Ok(Session { key, role: self.role })
+    }
+}
+
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct Session {
+    key: [u8; 32],
+    #[zeroize(skip)]
+    role: Role,
+}
+
+impl Session {
+    fn mac(&self, label: &[u8]) -> [u8; 32] {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).expect("HMAC accepts 32-byte keys");
+        mac.update(label);
+        mac.finalize().into_bytes().into()
+    }
+    pub fn confirmation(&self) -> [u8; 32] { self.mac(self.role.confirmation_label()) }
+    pub fn verify(&self, confirmation: &[u8; 32]) -> Result<(), AuthError> {
+        if bool::from(self.mac(self.role.other().confirmation_label()).ct_eq(confirmation)) { Ok(()) }
+        else { Err(AuthError::Confirmation) }
+    }
+    pub fn sas(&self) -> String {
+        let bytes = self.mac(b"warpdrop-v1-sas");
+        format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pair(a: &str, b: &str, ekm_a: [u8; 32], ekm_b: [u8; 32]) -> (Session, Session) {
+        let a = Pake::start(Role::Sender, a).unwrap();
+        let b = Pake::start(Role::Receiver, b).unwrap();
+        let am = a.message(); let bm = b.message();
+        (a.finish(bm, &ekm_a).unwrap(), b.finish(am, &ekm_b).unwrap())
+    }
+    #[test]
+    fn matching_codes() {
+        let (a,b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7;32], [7;32]);
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.sas(), b.sas());
+        a.verify(&b.confirmation()).unwrap(); b.verify(&a.confirmation()).unwrap();
+        assert!(a.verify(&a.confirmation()).is_err());
+    }
+    #[test]
+    fn wrong_code_fails() {
+        let (a,b) = pair("4-cobalt-anvil", "5-cobalt-anvil", [7;32], [7;32]);
+        assert!(a.verify(&b.confirmation()).is_err());
+        assert!(b.verify(&a.confirmation()).is_err());
+    }
+    #[test]
+    fn tampered_ekm_fails() {
+        let (a,b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7;32], [8;32]);
+        assert!(a.verify(&b.confirmation()).is_err());
+    }
+    #[test]
+    fn rejects_invalid_and_identity_points() {
+        for point in [[255;32], [0;32]] {
+            assert!(Pake::start(Role::Sender, "4-cobalt-anvil").unwrap().finish(point, &[7;32]).is_err());
+        }
+    }
+    #[test]
+    fn words_and_codes() {
+        let words = wordlist();
+        let unique: std::collections::HashSet<_> = words.iter().collect();
+        assert!(words.len() >= 256); assert_eq!(words.len(), unique.len());
+        for _ in 0..100 { validate_code(&generate_code()).unwrap(); }
+        for code in ["", "0-cobalt-anvil", "4-cobalt", "4-COBALT-anvil", "4-cobalt-anvil-extra"] {
+            assert!(validate_code(code).is_err());
+        }
+    }
+}

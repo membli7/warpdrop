@@ -1,0 +1,15 @@
+[package]
+name = "warpdrop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+curve25519-dalek = { version = "4", features = ["digest", "rand_core"] }
+hkdf = "0.12"
+hmac = "0.12"
+rand = "0.8"
+sha2 = "0.10"
+subtle = "2"
+zeroize = "1"
