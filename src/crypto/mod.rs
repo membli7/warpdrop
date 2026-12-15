@@ -116,6 +116,9 @@ impl Pake {
 
     /// Consumes the ephemeral state so a PAKE exchange cannot be reused.
     pub fn finish(self, peer: [u8; 32], ekm: &[u8; 32]) -> Result<Session, AuthError> {
+        if peer == self.message {
+            return Err(AuthError::InvalidPoint);
+        }
         let point = CompressedRistretto(peer).decompress().ok_or(AuthError::InvalidPoint)?;
         let unmasked = point - self.password * self.role.other().mask();
         if point == RistrettoPoint::identity() || unmasked == RistrettoPoint::identity() {
@@ -129,6 +132,7 @@ impl Pake {
         transcript.update(sender);
         transcript.update(receiver);
         transcript.update(shared);
+        transcript.update(self.password.as_bytes());
         let mut ikm: [u8; 32] = transcript.finalize().into();
         shared.zeroize();
         let mut key = [0; 32];
@@ -171,6 +175,18 @@ mod tests {
         let am = a.message(); let bm = b.message();
         (a.finish(bm, &ekm_a).unwrap(), b.finish(am, &ekm_b).unwrap())
     }
+    #[test]
+    fn discovery_tag_matches_sha256_prefix() {
+        assert_eq!(discovery_tag("4-cobalt-anvil").unwrap(), [0x32, 0x32, 0x27, 0x25]);
+    }
+
+    #[test]
+    fn rejects_reflected_share() {
+        let sender = Pake::start(Role::Sender, "4-cobalt-anvil").unwrap();
+        let reflected = sender.message();
+        assert!(sender.finish(reflected, &[7; 32]).is_err());
+    }
+
     #[test]
     fn matching_codes() {
         let (a,b) = pair("4-cobalt-anvil", "4-cobalt-anvil", [7;32], [7;32]);

@@ -1,1 +1,4 @@
 /target/
+/.toolchain/
+/.cargo-home/
+/.rustup/
