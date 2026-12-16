@@ -1,0 +1,5 @@
+Cargo.toml text eol=lf
+Cargo.lock text eol=lf
+src/** text eol=lf
+tests/** text eol=lf
+verification/** text eol=lf

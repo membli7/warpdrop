@@ -10,6 +10,7 @@ inputs() {
 inputs > "$evidence/inputs.sha256"
 {
     date -u
+    echo "WARPDROP_TEST_MDNS=${WARPDROP_TEST_MDNS:-0}"
     uname -srmo
     cargo -V
     rustc -Vv
@@ -22,8 +23,10 @@ run() {
     shift
     printf '\n$ %s\n' "$*"
     if "$@" >"$evidence/$label.log" 2>&1; then
+        echo "PASS $label"
         tail -n 8 "$evidence/$label.log"
     else
+        echo "FAIL $label"
         tail -n 45 "$evidence/$label.log"
         failed=1
         return 1
@@ -44,4 +47,5 @@ else
     failed=1
 fi
 inputs | diff - "$evidence/inputs.sha256" || failed=1
+echo "Verification exit status $failed"
 exit "$failed"

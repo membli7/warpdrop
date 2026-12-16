@@ -43,7 +43,13 @@ async fn main() -> Result<()> {
             eprintln!("Hashing files...");
             let src = Arc::new(Source::build(path, chunk_size).await?);
             if browser {
-                return web::serve_with_options(src, port, allow_web_output, web_seconds.unwrap_or(900)).await;
+                return web::serve_with_options(
+                    src,
+                    port,
+                    allow_web_output,
+                    web_seconds.unwrap_or(900),
+                )
+                .await;
             }
             offer(Offer::Files(src), port, streams, !no_compress, quiet).await
         }

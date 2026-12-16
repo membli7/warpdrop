@@ -10,6 +10,7 @@ import signal
 import ssl
 import subprocess as sp
 import tempfile
+import termios
 import time
 import zipfile
 from contextlib import contextmanager
@@ -32,7 +33,7 @@ def process(*args, **kwargs):
 def until(fd, marker, seconds=15):
     deadline = time.monotonic() + seconds
     data = b""
-    while marker not in data:
+    while not re.search(marker, data):
         assert select.select([fd], [], [], max(0, deadline-time.monotonic()))[0], "prompt timeout"
         chunk = os.read(fd, 8192)
         assert chunk, "unexpected exit before prompt"
@@ -43,7 +44,7 @@ def until(fd, marker, seconds=15):
 @contextmanager
 def offer(*args):
     with process("--quiet", *args, stderr=sp.PIPE) as sender:
-        line = until(sender.stderr.fileno(), b"warpdrop |").decode()
+        line = until(sender.stderr.fileno(), rb"warpdrop \| code [^\n]+:\d+\r?\n").decode()
         code, port = re.search(r"code (\S+) \| [\d.]+:(\d+)", line).groups()
         yield sender, [code, "--addr", "127.0.0.1:" + port]
 
@@ -55,9 +56,10 @@ def run(*args):
 def consent(key, label):
     with offer("send", "sample") as (sender, peer):
         master, slave = pty.openpty()
+        termios.tcsetwinsize(slave, (30, 120))
         try:
             with process("recv", *peer, "--out", label, stdin=slave, stderr=slave) as recv:
-                prompt = until(master, b"Expires in 90 seconds.")
+                prompt = until(master, rb"Expires in 90 seconds\.")
                 assert b"Incoming folder: sample" in prompt and peer[0].encode() not in prompt
                 assert not Path(label).exists()
                 start = time.monotonic()
@@ -113,7 +115,7 @@ def https():
     assert result.returncode and b"--allow-web-output" in result.stderr
     assert b"https://" not in result.stderr and not list(Path().glob("warpdrop-inbox-*"))
     with process("send", "sample", "--web", "--allow-web-output", stderr=sp.PIPE) as server:
-        info = until(server.stderr.fileno(), b"Ctrl+C to stop.").decode()
+        info = until(server.stderr.fileno(), rb"Ctrl\+C to stop\.").decode()
         host, port, token = re.search(r"https://([\d.]+):(\d+)/#([a-f0-9]+)", info).groups()
         fingerprint = re.search(r"SHA-256: ([a-f0-9]+)", info)[1]
         auth = {"Authorization": "Bearer " + token}
@@ -148,7 +150,7 @@ def https():
 
     with process("send", "sample", "--web", "--allow-web-output", "--web-seconds", "2",
                  stderr=sp.PIPE) as short:
-        until(short.stderr.fileno(), b"Ctrl+C to stop.")
+        until(short.stderr.fileno(), rb"Ctrl\+C to stop\.")
         start = time.monotonic()
         assert short.wait(timeout=6) == 0 and time.monotonic() - start >= 1.8
         print("PASS HTTPS automatic expiry (2 seconds)")
@@ -179,13 +181,13 @@ with tempfile.TemporaryDirectory() as tmp:
         result = run("clip", "recv", *peer)
         assert result.stdout == "héllo".encode() and result.returncode == sender.wait(timeout=10) == 0
         print("PASS UTF-8 text")
+    https()
+    resume()
     if os.getenv("WARPDROP_TEST_MDNS") == "1":
         with offer("clip", "send", "discovery") as (sender, peer):
             result = run("clip", "recv", peer[0])
-            assert result.stdout == b"discovery" and result.returncode == sender.wait(timeout=10) == 0
+            assert result.stdout == b"discovery" and result.returncode == sender.wait(timeout=10) == 0, result.stderr
             print("PASS same-host mDNS discovery and transfer")
-    https()
-    resume()
     for key, label in [(b"Y", "yes"), (b"N", "no"), (b"\r", "enter"),
                        (b"\x1b", "escape"), (None, "timeout")]:
         consent(key, label)
