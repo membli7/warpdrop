@@ -18,9 +18,7 @@ use warpdrop::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("cannot install ring"))?;
+    transport::tls_provider()?;
     let args = Cli::parse();
     let quiet = args.quiet;
     match args.command {

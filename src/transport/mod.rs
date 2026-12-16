@@ -114,8 +114,13 @@ fn transport(limit: usize) -> Arc<quinn::TransportConfig> {
         .keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(t)
 }
-fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
-    rustls::crypto::CryptoProvider::get_default()
+pub fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
+    use rustls::crypto::CryptoProvider;
+    if CryptoProvider::get_default().is_none() {
+        // A concurrent caller may install the process default first.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    CryptoProvider::get_default()
         .cloned()
         .context("TLS provider must be initialized before opening an endpoint")
 }

@@ -7,18 +7,8 @@ use warpdrop::{
     transport::{listen, receive, report, send, Offer},
 };
 const CODE: &str = "4-cobalt-anvil";
-fn init() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .unwrap()
-    });
-}
-
 #[tokio::test]
 async fn clipboard_and_wrong_code() -> Result<()> {
-    init();
     for code in [CODE, "5-cobalt-anvil"] {
         let ep = listen(0)?;
         let addr = ([127, 0, 0, 1], ep.local_addr()?.port()).into();
@@ -50,7 +40,6 @@ async fn clipboard_and_wrong_code() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupted_50_mib_resumes() -> Result<()> {
-    init();
     timeout(Duration::from_secs(180), resume_scenario()).await?
 }
 async fn resume_scenario() -> Result<()> {
@@ -109,7 +98,6 @@ async fn resume_scenario() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_file_consent() -> Result<()> {
-    init();
     let tmp = tempfile::tempdir()?;
     let input = tmp.path().join("sample.txt");
     fs::write(&input, b"synthetic")?;
