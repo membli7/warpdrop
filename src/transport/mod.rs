@@ -354,16 +354,15 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         };
         wire.send(CONFIRM, &confirmation).await?;
         let proof = wire.fixed(CONFIRM).await?;
-        let session = security
-            .secrets
-            .lock()
-            .unwrap()
-            .session
-            .take()
-            .context("cancelled")?;
-        session.verify(&proof)?;
-        p.send_modify(|v| v.sas = session.sas());
-        drop(session);
+        ensure!(!security.blocked(ip), "blocked peer");
+        let sas = {
+            let mut keys = security.secrets.lock().unwrap();
+            security.live()?;
+            let session = keys.session.take().context("cancelled")?;
+            session.verify(&proof)?;
+            session.sas()
+        };
+        p.send_modify(|v| v.sas = sas);
         security.claim(ip)?;
         Ok::<_, anyhow::Error>(wire)
     })
@@ -395,19 +394,29 @@ pub async fn send(
     validate_code(code)?;
     ensure!((1..=32).contains(&streams), "streams must be 1..32");
     p.security.attach(ep)?;
-    let incoming = loop {
+    // Keep audited file offers available to other peers after a bad code.
+    // Clipboard and single-attempt library callers keep their original contract.
+    let retry = matches!(offer, Offer::Files(_)) && p.security.audited();
+    let (conn, mut ctl) = loop {
+        p.security.live()?;
         let incoming = ep.accept().await.context("endpoint closed")?;
-        if !p.security.blocked(incoming.remote_address().ip()) {
-            break incoming;
+        if p.security.blocked(incoming.remote_address().ip()) {
+            incoming.refuse();
+            continue;
         }
-        incoming.refuse();
+        let conn = timeout(
+            Duration::from_secs(15),
+            std::future::IntoFuture::into_future(incoming),
+        )
+        .await??;
+        match authenticate(&conn, Role::Sender, code, &p).await {
+            Ok(ctl) => break (conn, ctl),
+            Err(_) if retry => {
+                p.send_modify(|v| v.state = "Authentication failed, waiting for recipient")
+            }
+            Err(e) => return Err(e),
+        }
     };
-    let conn = timeout(
-        Duration::from_secs(15),
-        std::future::IntoFuture::into_future(incoming),
-    )
-    .await??;
-    let mut ctl = authenticate(&conn, Role::Sender, code, &p).await?;
     match offer {
         Offer::Text(text) => {
             ensure!(text.len() <= MAX_CLIP, "clipboard too large");
@@ -622,8 +631,8 @@ async fn receive_data(
         ack[..4].copy_from_slice(&data[..4]);
         let i = u32::from_be_bytes(data[..4].try_into()?) as usize;
         let mut target = rx.lock().await;
-        p.security
-            .charge(m.chunks.get(i).context("invalid index")?.len as u64)?;
+        let expected = m.chunks.get(i).context("invalid index")?.len;
+        p.security.charge(expected.max(data.len() - 5) as u64)?;
         let prior = target.has(i);
         let ok = target.write(i, data[4] == 1, data[5..].to_vec()).await?;
         if !ok {

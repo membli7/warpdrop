@@ -93,7 +93,14 @@ async fn authorize(
     };
     // The public shell receives only a fragment. Native download forms keep
     // streaming in the browser without putting the credential in a URL.
-    let path = req.uri().path();
+    if let Some(header) = req.headers().get(header::AUTHORIZATION) {
+        if !valid(header.as_bytes(), b"Bearer ") {
+            return denied();
+        }
+        if c.claim(ip).is_err() {
+            return Status::FORBIDDEN.into_response();
+        }
+    }
     if path == "/archive" || path.starts_with("/file/") {
         if req.method() != axum::http::Method::POST {
             return denied();
@@ -119,18 +126,8 @@ async fn authorize(
         drop(permit);
         return secure(next.run(Request::from_parts(parts, Body::empty())).await);
     }
-    if path != "/" || req.headers().contains_key(header::AUTHORIZATION) {
-        let provided = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .map(HeaderValue::as_bytes)
-            .unwrap_or_default();
-        if !valid(provided, b"Bearer ") {
-            return denied();
-        }
-        if c.claim(ip).is_err() {
-            return Status::FORBIDDEN.into_response();
-        }
+    if path != "/" && !req.headers().contains_key(header::AUTHORIZATION) {
+        return denied();
     }
     let _slot = if path == "/upload" {
         let Ok(slot) = s.slots.try_acquire() else {

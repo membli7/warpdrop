@@ -128,6 +128,10 @@ fn mode(meta: &fs::Metadata) -> u32 {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("manifest exceeds 100000 entries")]
+pub struct TooManyFiles;
+
 fn walk(root: &Path, name: String, paths: &mut Vec<String>) -> Result<()> {
     sanitize(&name)?;
     let path = root.join(&name);
@@ -143,7 +147,7 @@ fn walk(root: &Path, name: String, paths: &mut Vec<String>) -> Result<()> {
             )?;
         }
     }
-    ensure!(paths.len() < 100_000, "too many files");
+    ensure!(paths.len() < 100_000, TooManyFiles);
     paths.push(name);
     Ok(())
 }
@@ -523,15 +527,15 @@ impl Receiver {
                 return Ok(false);
             }
             let _guard = security.writing()?;
+            security.check_canary()?;
             check_staging(&security, &path)?;
             let mut f = OpenOptions::new().write(true).open(path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                ensure!(
-                    f.metadata()?.nlink() == 1,
-                    "refusing hard-linked staging file"
-                );
+                if f.metadata()?.nlink() != 1 {
+                    return Err(security.trip("hard-linked staging file"));
+                }
             }
             f.seek(SeekFrom::Start(c.offset))?;
             f.write_all(&data)?;

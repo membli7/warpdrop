@@ -67,9 +67,15 @@ Direct web mode still presents a self-signed LAN certificate. For the temporary 
 
 The gateway shares only a generated Warpdrop-test.txt and accepts the same bytes back under a fixed filename. It closes after a match or session expiry. A successful return verifies the file in Windows Downloads/Warpdrop. No root certificates, firewall rules or browser exceptions are needed for this route.
 
-When a web session is running, requests to decoy paths and rejected authorizations generate separate counters. The terminal and local test dashboard report snapshots at powers of two to limit logging. A hit can be a scanner or an ordinary mistake. If unexpected requests appear, stop the session and restart with a fresh QR. The counters cover only this app.
-
 For a local encrypted round trip without publishing a tunnel, place the Linux release at target/linux-x86_64/warpdrop and run `python3 -B tools/check-phone.py` in Ubuntu with Python cryptography and Node 22. It uses a temporary Downloads folder.
+
+## Session protection
+
+Both `send` and `recv` accept `--honeypot`, `--decoy-ports 8080,8443,2222`, `--max-bytes 10737418240` and `--audit-log ./warpdrop-audit.jsonl`. The values shown are defaults. HTTPS enables the honeypot automatically. Use `--honeypot=false` to disable the extra listeners and web traps. Loopback HTTPS keeps the decoys on loopback. Occupied ports are skipped.
+
+One decoy hit or three failed credentials block the source IP for 30 minutes within this process. A valid web credential binds to the first client IP for repeat requests. A second IP presenting it trips the failsafe. Clients behind a shared gateway may look identical.
+
+The byte cap covers the offered content and cumulative transfer data including retries, repeated downloads, ZIP overhead and uploads. A receiver creates a canary after consent and before staging. HTTPS monitors its upload inbox. Keep the canary untouched. On a security trip, Warpdrop stops the session, reports the cause and exits with code 42. Check the audit log and any read-only evidence under `.warpdrop-quarantine-*` before starting another session. Early manifest rejection can occur before any output exists.
 
 ## Limits and checks
 

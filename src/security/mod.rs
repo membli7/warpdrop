@@ -50,6 +50,9 @@ struct Canary {
 }
 impl Canary {
     fn intact(&self) -> Result<()> {
+        let root = self.path.parent().context("missing canary directory")?;
+        chunker::regular(&root.symlink_metadata()?)?;
+        ensure!(root.canonicalize()? == root, "canary directory moved");
         let meta = self.path.symlink_metadata()?;
         chunker::regular(&meta)?;
         ensure!(
@@ -69,6 +72,7 @@ pub struct FailsafeController {
     pub(crate) secrets: Mutex<Zeroizing<Secrets>>,
     owner: Mutex<Option<IpAddr>>,
     peers: DashMap<IpAddr, BlockEntry>,
+    incidents: AtomicUsize,
     audit: Mutex<Option<audit::Audit>>,
     pub(crate) stop: CancellationToken,
     reason: OnceLock<String>,
@@ -88,6 +92,18 @@ pub struct FailsafeController {
     pub(crate) web: axum_server::Handle<std::net::SocketAddr>,
 }
 pub type Controller = Arc<FailsafeController>;
+impl Drop for FailsafeController {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if self.reason.get().is_none() {
+            if let Ok(Some(c)) = self.canary.get_mut() {
+                if c.intact().is_ok() {
+                    let _ = fs::remove_file(&c.path);
+                }
+            }
+        }
+    }
+}
 impl FailsafeController {
     pub fn new(max: u64, path: &Path, traps: bool) -> Result<Controller> {
         Ok(Self::build(max, Some(audit::Audit::open(path)?), traps))
@@ -100,6 +116,7 @@ impl FailsafeController {
             secrets: Mutex::new(Zeroizing::new(Secrets::default())),
             owner: Mutex::default(),
             peers: DashMap::new(),
+            incidents: AtomicUsize::new(0),
             audit: Mutex::new(audit),
             stop: CancellationToken::new(),
             reason: OnceLock::new(),
@@ -164,8 +181,14 @@ impl FailsafeController {
             .get(&ip)
             .is_some_and(|b| b.expires > Instant::now() && b.failures >= 3)
     }
+    pub(crate) fn audited(&self) -> bool {
+        self.audit.lock().unwrap().is_some()
+    }
     pub fn incident(&self, ip: IpAddr, decoy: bool, detail: &str) {
         let now = Instant::now();
+        if self.incidents.fetch_add(1, Ordering::Relaxed) % 1024 == 1023 {
+            self.peers.retain(|_, entry| entry.expires > now);
+        }
         let mut b = self.peers.entry(ip).or_insert(BlockEntry {
             failures: 0,
             expires: now + TTL,
@@ -206,7 +229,8 @@ impl FailsafeController {
         let mut remaining = self.max;
         for f in &m.files {
             if chunker::sanitize(&f.rel_path).is_err() {
-                return Err(self.trip(format!("unsafe rel_path {:?}", f.rel_path)));
+                let name: String = f.rel_path.chars().take(256).collect();
+                return Err(self.trip(format!("unsafe rel_path {name:?}")));
             }
             remaining = remaining
                 .checked_sub(f.size)
@@ -242,6 +266,10 @@ impl FailsafeController {
     }
     pub fn arm(self: &Arc<Self>, out: &Path) -> Result<()> {
         let _guard = self.writing()?;
+        ensure!(
+            self.canary.lock().unwrap().is_none(),
+            "output already armed"
+        );
         if let Ok(meta) = out.symlink_metadata() {
             chunker::regular(&meta).map_err(|e| self.trip(e.to_string()))?;
         }
@@ -333,6 +361,7 @@ impl FailsafeController {
             }
             anyhow::bail!("FAILSAFE_TRIPPED: {reason}");
         }
+        let _guard = self.io.lock().unwrap();
         if let Some(c) = self.canary.lock().unwrap().take() {
             fs::remove_file(c.path)?;
         }

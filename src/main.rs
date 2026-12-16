@@ -64,7 +64,13 @@ async fn run(command: Command, quiet: bool, c: Controller) -> Result<()> {
             security,
         } => {
             eprintln!("Hashing files...");
-            let src = Arc::new(Source::build(path, chunk_size).await?);
+            let src = Arc::new(Source::build(path, chunk_size).await.map_err(|err| {
+                if err.is::<warpdrop::chunker::TooManyFiles>() {
+                    c.trip(err.to_string())
+                } else {
+                    err
+                }
+            })?);
             c.manifest(&src.manifest)?;
             if browser {
                 return web::serve_protected(

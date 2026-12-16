@@ -141,7 +141,8 @@ def https():
         assert request("POST", "/upload?name=item", payload, auth)[0] == 201
         inbox = Path("Downloads/Warpdrop")
         assert inbox.stat().st_mode & 0o077 == 0
-        item, = inbox.iterdir()
+        item, = inbox.glob("*.upload")
+        assert len(list(inbox.glob(".warpdrop-canary-*.txt"))) == 1
         assert item.read_bytes() == payload and item.suffix == ".upload"
         for _ in range(2):
             assert request("POST", "/upload?name=sample.txt", b"example", auth)[0] == 201
