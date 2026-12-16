@@ -20,6 +20,8 @@ pub enum Command {
     /// Offer one file or directory
     Send {
         path: PathBuf,
+        #[command(flatten)]
+        security: Security,
         #[arg(long, default_value_t = 0)]
         port: u16,
         #[arg(long,default_value_t=4,value_parser=streams)]
@@ -46,9 +48,8 @@ pub enum Command {
         /// Explicitly accept an authenticated file offer without prompting
         #[arg(long)]
         accept: bool,
-        /// Reject larger file offers before creating output
-        #[arg(long)]
-        max_bytes: Option<u64>,
+        #[command(flatten)]
+        security: Security,
         #[command(flatten)]
         peer: Peer,
         /// Destination folder (default: Downloads/Warpdrop)
@@ -62,6 +63,18 @@ pub enum Command {
         #[command(subcommand)]
         action: Clip,
     },
+}
+#[derive(Args)]
+pub struct Security {
+    /// Enable decoy listeners and web traps (default on for HTTPS)
+    #[arg(long,num_args=0..=1,require_equals=true,default_missing_value="true")]
+    pub honeypot: Option<bool>,
+    #[arg(long,value_delimiter=',',default_value="8080,8443,2222",value_parser=clap::value_parser!(u16).range(1025..))]
+    pub decoy_ports: Vec<u16>,
+    #[arg(long,default_value_t=warpdrop::security::DEFAULT_MAX)]
+    pub max_bytes: u64,
+    #[arg(long, default_value = "./warpdrop-audit.jsonl")]
+    pub audit_log: PathBuf,
 }
 #[derive(Args)]
 pub struct Peer {

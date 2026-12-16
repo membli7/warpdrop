@@ -1,6 +1,7 @@
 use crate::{
     chunker::{Manifest, Receiver, Source},
     crypto::{validate_code, Pake, Role},
+    security::{Controller, FailsafeController},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
@@ -56,13 +57,29 @@ pub struct Progress {
     pub file_done: u64,
     file_bytes: Vec<u64>,
 }
-pub type Report = watch::Sender<Progress>;
+#[derive(Clone)]
+pub struct Report {
+    updates: watch::Sender<Progress>,
+    security: Controller,
+}
+impl std::ops::Deref for Report {
+    type Target = watch::Sender<Progress>;
+    fn deref(&self) -> &Self::Target {
+        &self.updates
+    }
+}
 pub fn report() -> Report {
-    watch::channel(Progress {
-        state: "Discovering",
-        ..Default::default()
-    })
-    .0
+    protected_report(FailsafeController::ephemeral())
+}
+pub fn protected_report(security: Controller) -> Report {
+    Report {
+        security,
+        updates: watch::channel(Progress {
+            state: "Discovering",
+            ..Default::default()
+        })
+        .0,
+    }
 }
 impl Progress {
     fn record(&mut self, m: &Manifest, i: usize) {
@@ -130,6 +147,7 @@ pub fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
 }
 
 pub fn listen(port: u16) -> Result<Endpoint> {
+    ensure!(port == 0 || port > 1024, "invalid listen port");
     let cert = rcgen::generate_simple_self_signed(vec!["warpdrop.local".into()])?;
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
     let mut tls = rustls::ServerConfig::builder_with_provider(tls_provider()?)
@@ -138,6 +156,7 @@ pub fn listen(port: u16) -> Result<Endpoint> {
         .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+    server.migration(false);
     server.transport_config(transport(1));
     Ok(Endpoint::server(
         server,
@@ -306,6 +325,9 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         v.peer = c.remote_address().to_string();
         v.state = "Handshaking";
     });
+    let security = &p.security;
+    let ip = c.remote_address().ip();
+    ensure!(!security.blocked(ip), "blocked peer");
     let result = timeout(Duration::from_secs(15), async {
         let (tx, rx) = match role {
             Role::Sender => c.accept_bi().await?,
@@ -313,21 +335,45 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         };
         ensure!(tx.id().index() == 0, "unexpected control stream");
         let mut wire = Wire(tx, rx);
-        let pake = Pake::start(role, code)?;
-        wire.send(PAKE, &pake.message()).await?;
-        let mut ekm = [0; 32];
-        c.export_keying_material(&mut ekm, b"warpdrop-channel-bind", b"")
-            .map_err(|_| anyhow!("export failed"))?;
-        let session = pake.finish(wire.fixed(PAKE).await?, &ekm)?;
-        wire.send(CONFIRM, &session.confirmation()).await?;
-        session.verify(&wire.fixed(CONFIRM).await?)?;
+        ensure!(!security.blocked(ip), "blocked peer");
+        let message = {
+            let mut keys = security.secrets.lock().unwrap();
+            security.live()?;
+            keys.pake.insert(Pake::start(role, code)?).message()
+        };
+        wire.send(PAKE, &message).await?;
+        let peer = wire.fixed(PAKE).await?;
+        let confirmation = {
+            let mut keys = security.secrets.lock().unwrap();
+            security.live()?;
+            let mut ekm = zeroize::Zeroizing::new([0; 32]);
+            c.export_keying_material(&mut *ekm, b"warpdrop-channel-bind", b"")
+                .map_err(|_| anyhow!("export failed"))?;
+            let pake = keys.pake.take().context("cancelled")?;
+            keys.session.insert(pake.finish(peer, &ekm)?).confirmation()
+        };
+        wire.send(CONFIRM, &confirmation).await?;
+        let proof = wire.fixed(CONFIRM).await?;
+        let session = security
+            .secrets
+            .lock()
+            .unwrap()
+            .session
+            .take()
+            .context("cancelled")?;
+        session.verify(&proof)?;
         p.send_modify(|v| v.sas = session.sas());
+        drop(session);
+        security.claim(ip)?;
         Ok::<_, anyhow::Error>(wire)
     })
     .await;
     match result {
         Ok(Ok(w)) => Ok(w),
         _ => {
+            use zeroize::Zeroize;
+            security.secrets.lock().unwrap().zeroize();
+            security.incident(ip, false, "SPAKE2");
             c.close(1u32.into(), b"authentication failed");
             bail!("authentication failed: check code and peer")
         }
@@ -348,7 +394,14 @@ pub async fn send(
 ) -> Result<()> {
     validate_code(code)?;
     ensure!((1..=32).contains(&streams), "streams must be 1..32");
-    let incoming = ep.accept().await.context("endpoint closed")?;
+    p.security.attach(ep)?;
+    let incoming = loop {
+        let incoming = ep.accept().await.context("endpoint closed")?;
+        if !p.security.blocked(incoming.remote_address().ip()) {
+            break incoming;
+        }
+        incoming.refuse();
+    };
     let conn = timeout(
         Duration::from_secs(15),
         std::future::IntoFuture::into_future(incoming),
@@ -362,6 +415,7 @@ pub async fn send(
         }
         Offer::Files(src) => {
             let m = &src.manifest;
+            p.security.manifest(m)?;
             let json = serde_json::to_vec(&**m)?;
             ensure!(
                 json.len() <= MAX_MANIFEST,
@@ -406,12 +460,16 @@ pub async fn send(
                         body.push(flag as u8);
                         body.extend(data);
                         for attempt in 0..=3 {
+                            p.security.charge(src.manifest.chunks[i].len as u64)?;
                             w.send(DATA, &body).await?;
                             let ack: [u8; 5] =
                                 timeout(Duration::from_secs(90), w.fixed(ACK)).await??;
                             ensure!(ack[..4] == id, "wrong chunk acknowledgment");
                             if ack[4] == 0 {
                                 break;
+                            }
+                            if ack[4] == 1 {
+                                p.security.mismatch()?;
                             }
                             ensure!(
                                 ack[4] == 1 && attempt < 3,
@@ -460,12 +518,15 @@ pub async fn receive(
     confirm: impl FnOnce(IncomingFileOffer<'_>) -> Result<bool>,
 ) -> Result<Option<String>> {
     validate_code(code)?;
+    ensure!(!p.security.blocked(addr.ip()), "blocked peer");
     let ep = client(streams)?;
+    p.security.attach(&ep)?;
     let conn = timeout(Duration::from_secs(15), ep.connect(addr, "warpdrop.local")?).await??;
     let mut ctl = authenticate(&conn, Role::Receiver, code, &p).await?;
     let text = if let Some(out) = out {
         let payload = timeout(Duration::from_secs(90), ctl.recv(MANIFEST, MAX_MANIFEST)).await??;
         let m: Arc<Manifest> = Arc::new(serde_json::from_slice(&payload)?);
+        p.security.manifest(&m)?;
         m.validate()?;
         let root = &m.files[0];
         let destination = std::path::absolute(&out)?.join(&root.rel_path);
@@ -478,7 +539,8 @@ pub async fn receive(
             conn.close(0u32.into(), b"declined");
             bail!("transfer declined");
         }
-        let receiver = Receiver::open(out, m.clone()).await?;
+        p.security.arm(&out)?;
+        let receiver = Receiver::open_protected(out, m.clone(), p.security.clone()).await?;
         p.send_modify(|v| v.start(&m, receiver.bitmap()));
         ctl.send(BITMAP, receiver.bitmap()).await?;
         let rx = Arc::new(Mutex::new(receiver));
@@ -486,6 +548,7 @@ pub async fn receive(
         let result = receive_pool(&conn, &mut ctl, &mut pool, rx.clone(), m, &p, streams).await;
         if let Err(e) = result {
             pool.shutdown().await;
+            p.security.live()?;
             rx.lock().await.checkpoint().await?;
             let _ = ctl.send(ERROR, b"transfer failed").await;
             return Err(e);
@@ -494,6 +557,7 @@ pub async fn receive(
         let receiver = Arc::try_unwrap(rx)
             .map_err(|_| anyhow!("workers still active"))?
             .into_inner();
+        p.security.check_canary()?;
         receiver.finish().await?;
         None
     } else {
@@ -558,8 +622,13 @@ async fn receive_data(
         ack[..4].copy_from_slice(&data[..4]);
         let i = u32::from_be_bytes(data[..4].try_into()?) as usize;
         let mut target = rx.lock().await;
+        p.security
+            .charge(m.chunks.get(i).context("invalid index")?.len as u64)?;
         let prior = target.has(i);
         let ok = target.write(i, data[4] == 1, data[5..].to_vec()).await?;
+        if !ok {
+            p.security.mismatch()?;
+        }
         if ok && !prior {
             p.send_modify(|v| v.record(&m, i));
         }

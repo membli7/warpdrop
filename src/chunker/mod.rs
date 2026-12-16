@@ -1,5 +1,6 @@
 //! Blocking filesystem operations run on Tokio's blocking pool. Use a private
 //! destination directory with no concurrent local writers.
+use crate::security::{Controller, FailsafeController};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -342,6 +343,7 @@ pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
 
 // Checkpoints store a 32-byte manifest digest and LSB-first bitmap.
 pub struct Receiver {
+    security: Controller,
     #[cfg(unix)]
     _lock: File,
     root: PathBuf,
@@ -364,7 +366,16 @@ impl Receiver {
         index < self.manifest.chunks.len() && marked(&self.bits, index)
     }
     pub async fn open(out: PathBuf, manifest: Arc<Manifest>) -> Result<Self> {
+        Self::open_protected(out, manifest, FailsafeController::ephemeral()).await
+    }
+    pub(crate) async fn open_protected(
+        out: PathBuf,
+        manifest: Arc<Manifest>,
+        security: Controller,
+    ) -> Result<Self> {
         spawn_blocking(move || {
+            let _guard = security.writing()?;
+            security.manifest(&manifest)?;
             manifest.validate()?;
             private_dir(&out, true)?;
             let root = out.canonicalize()?;
@@ -379,6 +390,11 @@ impl Receiver {
             let staging = root.join(format!(".warpdrop-{}.part", manifest.transfer_id));
             let digest = *blake3::hash(&serde_json::to_vec(&*manifest)?).as_bytes();
             let mut bits = vec![0; manifest.chunks.len().div_ceil(8)];
+            for path in [&state, &staging] {
+                if let Ok(meta) = path.symlink_metadata() {
+                    regular(&meta).map_err(|e| security.trip(e.to_string()))?;
+                }
+            }
             let resume = state.try_exists()?;
             if resume {
                 let meta = state.symlink_metadata()?;
@@ -391,15 +407,22 @@ impl Receiver {
                     "wrong checkpoint"
                 );
                 bits.copy_from_slice(&data[32..]);
+                security.track(&state);
+                security.track(&staging);
             } else {
                 for e in &manifest.files {
                     ensure!(
-                        !checked(&root, &e.rel_path)?.try_exists()?,
+                        !checked(&root, &e.rel_path)
+                            .map_err(|err| security
+                                .trip(format!("unsafe destination {:?}: {err}", e.rel_path)))?
+                            .try_exists()?,
                         "destination already exists"
                     );
                 }
                 private_dir(&staging, false)?;
-                save(&state, &digest, &bits)?;
+                security.track(&state);
+                security.track(&staging);
+                save(&state, &digest, &bits, &security)?;
             }
             regular(&staging.symlink_metadata()?)?;
             ensure!(staging.is_dir(), "invalid staging path");
@@ -409,7 +432,10 @@ impl Receiver {
                 fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
             }
             for (i, e) in manifest.files.iter().enumerate() {
-                let dst = checked(&root, &e.rel_path)?;
+                security.live()?;
+                let dst = checked(&root, &e.rel_path).map_err(|err| {
+                    security.trip(format!("unsafe destination {:?}: {err}", e.rel_path))
+                })?;
                 if e.directory {
                     private_dir(&dst, true)?;
                     continue;
@@ -423,8 +449,8 @@ impl Receiver {
                     continue;
                 }
                 let part = staging.join(i.to_string());
-                if resume && part.try_exists()? {
-                    regular(&part.symlink_metadata()?)?;
+                if resume && part.symlink_metadata().is_ok() {
+                    regular(&part.symlink_metadata()?).map_err(|e| security.trip(e.to_string()))?;
                     ensure!(part.is_file(), "invalid partial file");
                 } else {
                     private_file(&part)?.set_len(e.size)?;
@@ -439,6 +465,7 @@ impl Receiver {
                 }
             }
             let receiver = Self {
+                security: security.clone(),
                 #[cfg(unix)]
                 _lock: lock,
                 root,
@@ -455,11 +482,16 @@ impl Receiver {
         .await?
     }
     fn persist(&self) -> Result<()> {
-        save(&self.state, &self.digest, &self.bits)
+        save(&self.state, &self.digest, &self.bits, &self.security)
     }
     pub async fn checkpoint(&mut self) -> Result<()> {
         let (path, digest, bits) = (self.state.clone(), self.digest, self.bits.clone());
-        spawn_blocking(move || save(&path, &digest, &bits)).await??;
+        let security = self.security.clone();
+        spawn_blocking(move || {
+            let _guard = security.writing()?;
+            save(&path, &digest, &bits, &security)
+        })
+        .await??;
         self.dirty = 0;
         Ok(())
     }
@@ -474,6 +506,7 @@ impl Receiver {
             return Ok(true);
         }
         let path = self.staging.join(c.file.to_string());
+        let security = self.security.clone();
         let ok = spawn_blocking(move || -> Result<bool> {
             if bytes.len() > c.len {
                 return Ok(false);
@@ -489,7 +522,8 @@ impl Receiver {
             if !valid(&data, &c) {
                 return Ok(false);
             }
-            regular(&path.symlink_metadata()?)?;
+            let _guard = security.writing()?;
+            check_staging(&security, &path)?;
             let mut f = OpenOptions::new().write(true).open(path)?;
             #[cfg(unix)]
             {
@@ -517,6 +551,9 @@ impl Receiver {
     pub async fn finish(mut self) -> Result<()> {
         self.checkpoint().await?;
         spawn_blocking(move || {
+            let security = &self.security;
+            let _guard = security.writing()?;
+            security.check_canary()?;
             ensure!(
                 (0..self.manifest.chunks.len()).all(|i| self.has(i)),
                 "incomplete transfer"
@@ -526,10 +563,13 @@ impl Receiver {
                     continue;
                 }
                 let part = self.staging.join(i.to_string());
-                let dst = checked(&self.root, &e.rel_path)?;
-                if part.try_exists()? {
-                    regular(&part.symlink_metadata()?)?;
+                let dst = checked(&self.root, &e.rel_path)
+                    .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
+                security.live()?;
+                if part.symlink_metadata().is_ok() {
+                    check_staging(security, &part)?;
                     ensure!(matches_file(&part, e)?, "whole file hash mismatch");
+                    security.check_canary()?;
                     // Hard-link publication cannot replace an unrelated destination.
                     if !dst.try_exists()? {
                         fs::hard_link(&part, &dst)?;
@@ -541,7 +581,9 @@ impl Receiver {
                 }
             }
             for e in self.manifest.files.iter().rev() {
-                let path = checked(&self.root, &e.rel_path)?;
+                security.live()?;
+                let path = checked(&self.root, &e.rel_path)
+                    .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
                 let mut perms = path.metadata()?.permissions();
                 #[cfg(unix)]
                 {
@@ -552,6 +594,7 @@ impl Receiver {
                 perms.set_readonly(e.mode & 0o200 == 0);
                 fs::set_permissions(path, perms)?;
             }
+            security.check_canary()?;
             fs::remove_file(&self.state)?;
             fs::remove_dir(&self.staging)?;
             Ok(())
@@ -570,14 +613,26 @@ fn matches_file(path: &Path, entry: &Entry) -> Result<bool> {
     Ok(h.finalize().as_bytes() == &entry.hash)
 }
 
-fn save(path: &Path, digest: &Digest, bits: &[u8]) -> Result<()> {
+fn check_staging(security: &Controller, path: &Path) -> Result<()> {
+    let dir = path.parent().context("staging directory missing")?;
+    for p in [dir, path] {
+        regular(&p.symlink_metadata()?)
+            .map_err(|e| security.trip(format!("unsafe staging path: {e}")))?;
+    }
+    ensure!(path.is_file(), "invalid partial file");
+    Ok(())
+}
+fn save(path: &Path, digest: &Digest, bits: &[u8], security: &Controller) -> Result<()> {
+    security.live()?;
     let tmp = path.with_extension(format!("tmp-{:032x}", rand::random::<u128>()));
     let mut f = private_file(&tmp)?;
+    security.track(&tmp);
     f.write_all(digest)?;
     f.write_all(bits)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(tmp, path)?;
+    fs::rename(&tmp, path)?;
+    security.untrack(&tmp);
     #[cfg(unix)]
     File::open(path.parent().context("no parent")?)?.sync_all()?;
     Ok(())

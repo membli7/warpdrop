@@ -12,6 +12,7 @@ use std::{
 use warpdrop::{
     chunker::Source,
     crypto::{generate_code, validate_code},
+    security::{Controller, FailsafeController},
     transport::{self, Offer, MAX_CLIP},
     web,
 };
@@ -21,7 +22,27 @@ async fn main() -> Result<()> {
     transport::tls_provider()?;
     let args = Cli::parse();
     let quiet = args.quiet;
-    match args.command {
+    let c = match &args.command {
+        Command::Send { security, web, .. } => FailsafeController::new(
+            security.max_bytes,
+            &security.audit_log,
+            security.honeypot.unwrap_or(*web),
+        )?,
+        Command::Recv { security, .. } => FailsafeController::new(
+            security.max_bytes,
+            &security.audit_log,
+            security.honeypot.unwrap_or(false),
+        )?,
+        _ => FailsafeController::ephemeral(),
+    };
+    let result = c.supervise(run(args.command, quiet, c.clone())).await;
+    if c.reason().is_some() {
+        std::process::exit(42);
+    }
+    result
+}
+async fn run(command: Command, quiet: bool, c: Controller) -> Result<()> {
+    match command {
         Command::Inspect { path, chunk_size } => {
             let src = Source::build(path, chunk_size).await?;
             let m = &src.manifest;
@@ -40,28 +61,34 @@ async fn main() -> Result<()> {
             web_loopback,
             allow_web_output,
             web_seconds,
+            security,
         } => {
             eprintln!("Hashing files...");
             let src = Arc::new(Source::build(path, chunk_size).await?);
+            c.manifest(&src.manifest)?;
             if browser {
-                return web::serve_bound(
+                return web::serve_protected(
                     src,
                     port,
                     allow_web_output,
                     web_seconds.unwrap_or(900),
                     web_loopback,
+                    c,
+                    &security.decoy_ports,
                 )
                 .await;
             }
-            offer(Offer::Files(src), port, streams, !no_compress, quiet).await
+            c.decoys(&security.decoy_ports, false).await?;
+            offer(Offer::Files(src), port, streams, !no_compress, quiet, c).await
         }
         Command::Recv {
             peer,
             out,
             streams,
             accept,
-            max_bytes,
+            security,
         } => {
+            c.decoys(&security.decoy_ports, false).await?;
             get(
                 peer,
                 Some(match out {
@@ -71,7 +98,7 @@ async fn main() -> Result<()> {
                 streams,
                 quiet,
                 accept,
-                max_bytes,
+                c,
             )
             .await
         }
@@ -89,14 +116,21 @@ async fn main() -> Result<()> {
                 }
             };
             ensure!(text.len() <= MAX_CLIP, "maximum text size is 8 MiB");
-            offer(Offer::Text(text), port, 1, false, quiet).await
+            offer(Offer::Text(text), port, 1, false, quiet, c).await
         }
         Command::Clip {
             action: Clip::Recv { peer },
-        } => get(peer, None, 1, quiet, false, None).await,
+        } => get(peer, None, 1, quiet, false, c).await,
     }
 }
-async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bool) -> Result<()> {
+async fn offer(
+    data: Offer,
+    port: u16,
+    streams: usize,
+    compress: bool,
+    quiet: bool,
+    c: Controller,
+) -> Result<()> {
     let ep = transport::listen(port)?;
     let port = ep.local_addr()?.port();
     let _ad = transport::advertise(port)
@@ -107,8 +141,8 @@ async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bo
             .map(|ip| ip.to_string())
             .unwrap_or_else(|_| "0.0.0.0".into())
     );
-    let code = generate_code();
-    let p = transport::report();
+    let code = zeroize::Zeroizing::new(generate_code());
+    let p = transport::protected_report(c);
     p.send_modify(|v| v.state = "Waiting for recipient");
     let result = tui::show(
         quiet,
@@ -128,10 +162,11 @@ async fn get(
     streams: usize,
     quiet: bool,
     accept: bool,
-    max_bytes: Option<u64>,
+    c: Controller,
 ) -> Result<()> {
-    validate_code(&peer.code)?;
-    let p = transport::report();
+    let code = zeroize::Zeroizing::new(peer.code);
+    validate_code(&code)?;
+    let p = transport::protected_report(c);
     if out.is_some() && !accept {
         ensure!(io::stdin().is_terminal() && io::stderr().is_terminal(),
             "file receipt needs an interactive terminal; pass --accept to authorize unattended receipt");
@@ -141,13 +176,7 @@ async fn get(
             Some(a) => a,
             None => transport::discover().await?,
         };
-        transport::receive(addr, &peer.code, out, streams, p, |offer| {
-            if let Some(limit) = max_bytes {
-                ensure!(
-                    offer.total_bytes <= limit,
-                    "offer exceeds --max-bytes {limit}"
-                );
-            }
+        transport::receive(addr, &code, out, streams, p, |offer| {
             if accept {
                 return Ok(true);
             }

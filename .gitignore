@@ -2,3 +2,4 @@
 /.toolchain/
 /.cargo-home/
 /.rustup/
+/warpdrop-audit.jsonl

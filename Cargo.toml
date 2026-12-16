@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+dashmap = "6"
 futures-util = { version = "0.3", default-features = false }
 anyhow = "1"
 curve25519-dalek = "5.1.0"
@@ -36,4 +37,5 @@ crossterm = { version = "0.29" }
 qrcode = { version = "0.14", default-features = false }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"

@@ -1,5 +1,7 @@
 use crate::chunker::{checked, private_dir, sanitize, Source};
+use crate::security::{Controller, FailsafeController, DEFAULT_MAX};
 use anyhow::{ensure, Context, Result};
+use axum::extract::ConnectInfo;
 use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -14,6 +16,7 @@ use futures_util::{stream, StreamExt};
 use qrcode::{Color, QrCode};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use std::{
     io::{IsTerminal, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
@@ -21,41 +24,20 @@ use std::{
     sync::Arc,
 };
 use subtle::ConstantTimeEq;
-use tokio::{io::AsyncWriteExt, sync::Semaphore};
+use tokio::sync::Semaphore;
 use tokio_util::io::{ReaderStream, SyncIoBridge};
+use zeroize::{Zeroize, Zeroizing};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 #[derive(Clone)]
 struct Share {
     source: Arc<Source>,
-    token: String,
+    security: Controller,
     inbox: PathBuf,
     slots: Arc<Semaphore>,
     quota: Arc<Semaphore>,
 }
-// Session-local counters. Never record a request URL, credential or peer address.
-#[derive(Default)]
-struct Guard {
-    probes: std::sync::atomic::AtomicUsize,
-    denied: std::sync::atomic::AtomicUsize,
-}
-impl Guard {
-    fn event(counter: &std::sync::atomic::AtomicUsize, label: &str) -> usize {
-        let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if total.is_power_of_two() {
-            eprintln!("Warpdrop security: {label} ({total} this session)");
-        }
-        total
-    }
-    fn denied(&self) -> Response {
-        Self::event(&self.denied, "rejected credential");
-        Status::UNAUTHORIZED.into_response()
-    }
-}
 fn router(s: Share) -> Router {
-    guarded_router(s, Arc::default())
-}
-fn guarded_router(s: Share, guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/files", get(files))
@@ -64,27 +46,57 @@ fn guarded_router(s: Share, guard: Arc<Guard>) -> Router {
         .route("/upload", post(upload))
         .fallback(|| async { Status::NOT_FOUND })
         .layer(DefaultBodyLimit::max(32 << 20))
-        .layer(middleware::from_fn_with_state(
-            (s.clone(), guard),
-            authorize,
-        ))
+        .layer(middleware::from_fn_with_state(s.clone(), authorize))
         .with_state(s)
 }
 async fn authorize(
-    State((s, guard)): State<(Share, Arc<Guard>)>,
+    State(s): State<Share>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
     next: Next,
 ) -> Response {
-    if matches!(req.uri().path(), "/.env" | "/.git/config" | "/wp-login.php") {
-        Guard::event(&guard.probes, "decoy path requested");
-        return Status::NOT_FOUND.into_response();
+    let ip = peer.ip();
+    let c = &s.security;
+    if c.blocked(ip) || c.live().is_err() {
+        return Status::FORBIDDEN.into_response();
     }
+    let path = req.uri().path();
+    if c.traps
+        && matches!(
+            path,
+            "/.env" | "/.git/config" | "/admin" | "/wp-login.php" | "/api/v1/keys" | "/config.json"
+        )
+    {
+        c.incident(ip, true, path);
+        let Ok(slot) = c.slots.clone().try_acquire_owned() else {
+            return Status::TOO_MANY_REQUESTS.into_response();
+        };
+        let bytes = c.bait(path).into_bytes().into_iter();
+        let stop = c.stop.clone();
+        let drip = stream::unfold((bytes, slot, stop), |(mut bytes, slot, stop)| async move {
+            let byte = bytes.next()?;
+            tokio::select! {_=stop.cancelled()=>None,_=tokio::time::sleep(std::time::Duration::from_millis(500))=>{
+                Some((Ok::<_,std::io::Error>(Bytes::from(vec![byte])),(bytes,slot,stop)))
+            }}
+        });
+        return secure(Body::from_stream(drip).into_response());
+    }
+    let denied = || {
+        c.incident(ip, false, "web credential");
+        Status::UNAUTHORIZED.into_response()
+    };
+    let valid = |v: &[u8], prefix: &[u8]| {
+        let keys = c.secrets.lock().unwrap();
+        !keys.token.is_empty()
+            && v.strip_prefix(prefix)
+                .is_some_and(|v| bool::from(v.ct_eq(keys.token.as_bytes())))
+    };
     // The public shell receives only a fragment. Native download forms keep
     // streaming in the browser without putting the credential in a URL.
     let path = req.uri().path();
     if path == "/archive" || path.starts_with("/file/") {
         if req.method() != axum::http::Method::POST {
-            return guard.denied();
+            return denied();
         }
         let Ok(permit) = s.slots.try_acquire() else {
             return Status::TOO_MANY_REQUESTS.into_response();
@@ -96,26 +108,28 @@ async fn authorize(
         )
         .await
         else {
-            return guard.denied();
+            return denied();
         };
-        if !bool::from(
-            bytes
-                .as_ref()
-                .ct_eq(format!("token={}", s.token).as_bytes()),
-        ) {
-            return guard.denied();
+        if !valid(&bytes, b"token=") {
+            return denied();
+        }
+        if c.claim(ip).is_err() {
+            return Status::FORBIDDEN.into_response();
         }
         drop(permit);
         return secure(next.run(Request::from_parts(parts, Body::empty())).await);
     }
-    if path != "/" {
+    if path != "/" || req.headers().contains_key(header::AUTHORIZATION) {
         let provided = req
             .headers()
             .get(header::AUTHORIZATION)
             .map(HeaderValue::as_bytes)
             .unwrap_or_default();
-        if !bool::from(provided.ct_eq(format!("Bearer {}", s.token).as_bytes())) {
-            return guard.denied();
+        if !valid(provided, b"Bearer ") {
+            return denied();
+        }
+        if c.claim(ip).is_err() {
+            return Status::FORBIDDEN.into_response();
         }
     }
     let _slot = if path == "/upload" {
@@ -228,7 +242,14 @@ fn verified_stream(s: Share, index: Option<usize>) -> Result<Response, Status> {
             .map_err(std::io::Error::other)?;
         Ok::<_, std::io::Error>(Bytes::new())
     });
-    Ok(Body::from_stream(ReaderStream::new(reader).chain(end)).into_response())
+    let output = ReaderStream::new(reader).map(move |chunk| {
+        let bytes = chunk?;
+        s.security
+            .charge(bytes.len() as u64)
+            .map_err(std::io::Error::other)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    Ok(Body::from_stream(output.chain(end)).into_response())
 }
 async fn archive(State(s): State<Share>) -> Result<Response, Status> {
     let mut res = verified_stream(s, None)?;
@@ -246,6 +267,7 @@ struct Upload {
 }
 async fn upload(State(s): State<Share>, Query(q): Query<Upload>, data: Bytes) -> Status {
     if q.name.contains('/') || sanitize(&q.name).is_err() || q.name.len() > 180 {
+        let _ = s.security.trip(format!("unsafe upload path {:?}", q.name));
         return Status::BAD_REQUEST;
     }
     // Charge at least 1 MiB per item to bound tiny-file floods as well.
@@ -264,17 +286,27 @@ async fn upload(State(s): State<Share>, Query(q): Query<Upload>, data: Bytes) ->
     let path = s
         .inbox
         .join(format!("{:016x}-{}{suffix}", OsRng.next_u64(), q.name));
-    let Ok(mut f) = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .await
-    else {
-        return Status::CONFLICT;
-    };
-    if f.write_all(&data).await.is_err() || f.sync_all().await.is_err() {
-        drop(f);
-        let _ = tokio::fs::remove_file(path).await;
+    let c = s.security.clone();
+    if c.charge(data.len() as u64).is_err() {
+        return Status::PAYLOAD_TOO_LARGE;
+    }
+    let written = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _guard = c.writing()?;
+        c.check_canary()?;
+        let tmp = path.with_file_name(format!(".warpdrop-{:032x}.part", rand::random::<u128>()));
+        let mut file = crate::chunker::private_file(&tmp)?;
+        c.track(&tmp);
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        c.check_canary()?;
+        std::fs::hard_link(&tmp, path)?;
+        std::fs::remove_file(&tmp)?;
+        c.untrack(&tmp);
+        Ok(())
+    })
+    .await;
+    if !matches!(written, Ok(Ok(()))) {
         return Status::INTERNAL_SERVER_ERROR;
     }
     budget.forget();
@@ -328,6 +360,33 @@ pub async fn serve_bound(
     seconds: u64,
     loopback: bool,
 ) -> Result<()> {
+    let c = FailsafeController::new(
+        DEFAULT_MAX,
+        std::path::Path::new("./warpdrop-audit.jsonl"),
+        true,
+    )?;
+    c.supervise(serve_protected(
+        src,
+        port,
+        allow_web_output,
+        seconds,
+        loopback,
+        c.clone(),
+        &[8080, 8443, 2222],
+    ))
+    .await
+}
+pub async fn serve_protected(
+    src: Arc<Source>,
+    port: u16,
+    allow_web_output: bool,
+    seconds: u64,
+    loopback: bool,
+    security: Controller,
+    ports: &[u16],
+) -> Result<()> {
+    ensure!(port == 0 || port > 1024, "invalid listen port");
+    security.manifest(&src.manifest)?;
     ensure!(
         std::io::stderr().is_terminal() || allow_web_output,
         "web pairing needs a terminal or --allow-web-output for private redirected stderr"
@@ -340,6 +399,7 @@ pub async fn serve_bound(
     };
     let listener = TcpListener::bind((ip, port))?;
     listener.set_nonblocking(true)?;
+    security.decoys(ports, loopback).await?;
     let cert = rcgen::generate_simple_self_signed(vec![ip.to_string()])?;
     let fingerprint = format!("{:x}", Sha256::digest(cert.cert.der().as_ref()));
     let tls = RustlsConfig::from_der(
@@ -349,19 +409,34 @@ pub async fn serve_bound(
     .await?;
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
-    let token = blake3::Hash::from_bytes(key).to_hex().to_string();
+    let mut token = Zeroizing::new(String::with_capacity(64));
+    for b in &key {
+        use std::fmt::Write;
+        write!(&mut *token, "{b:02x}")?;
+    }
+    key.zeroize();
     let inbox = crate::downloads::destination()?;
     private_dir(&inbox, true).context("create Downloads/Warpdrop")?;
-    let url = format!("https://{}/#{token}", listener.local_addr()?);
-    eprintln!("{}\n{url}\nVerify certificate SHA-256: {fingerprint}\nAnyone with the URL can download and upload. Inbox: {}\nExpires in {seconds} seconds. Ctrl+C to stop.",qr(&url)?,inbox.display());
+    security.arm(&inbox)?;
+    let inbox = inbox.canonicalize()?;
+    let url = Zeroizing::new(format!("https://{}/#{}", listener.local_addr()?, *token));
+    eprintln!("{}\n{}\nVerify certificate SHA-256: {fingerprint}\nAnyone with the URL can download and upload. Inbox: {}\nExpires in {seconds} seconds. Ctrl+C to stop.",qr(&url)?,*url,inbox.display());
+    drop(url);
+    {
+        let mut keys = security.secrets.lock().unwrap();
+        security.live()?;
+        keys.token = std::mem::take(&mut *token);
+    }
     let service = router(Share {
         source: src,
-        token,
+        security: security.clone(),
         inbox,
         slots: Arc::new(Semaphore::new(2)),
         quota: Arc::new(Semaphore::new(512)),
     });
-    let server = axum_server::from_tcp_rustls(listener, tls)?.serve(service.into_make_service());
+    let server = axum_server::from_tcp_rustls(listener, tls)?
+        .handle(security.web.clone())
+        .serve(service.into_make_service_with_connect_info::<SocketAddr>());
     tokio::select! {r=server=>r?,_=tokio::time::sleep(std::time::Duration::from_secs(seconds))=>{},_=tokio::signal::ctrl_c()=>{}}
     Ok(())
 }
@@ -371,46 +446,74 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use tower::ServiceExt;
-    #[tokio::test]
-    async fn decoys_do_not_expose_files_or_lock_out_valid_clients() -> Result<()> {
+    fn test_security() -> Controller {
+        let c = FailsafeController::ephemeral();
+        c.secrets.lock().unwrap().token = "secret".into();
+        c
+    }
+    fn request() -> axum::http::request::Builder {
+        Request::builder().extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+    }
+    #[tokio::test(start_paused = true)]
+    async fn web_traps_block_before_auth_and_detect_replay() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let source = tmp.path().join("sample");
-        std::fs::write(&source, "private")?;
-        let guard = Arc::new(Guard::default());
-        let app = guarded_router(
-            Share {
-                source: Arc::new(Source::build(source, 32).await?),
-                inbox: tmp.path().to_owned(),
-                token: "test".into(),
-                slots: Arc::new(Semaphore::new(1)),
-                quota: Arc::new(Semaphore::new(1)),
-            },
-            guard.clone(),
-        );
-        for path in ["/.env", "/.git/config", "/wp-login.php"] {
+        let path = tmp.path().join("sample");
+        std::fs::write(&path, "private")?;
+        let log = tmp.path().join("audit");
+        let c = FailsafeController::new(DEFAULT_MAX, &log, true)?;
+        c.secrets.lock().unwrap().token = "fixture".into();
+        let app = router(Share {
+            source: Arc::new(Source::build(path, 32).await?),
+            inbox: tmp.path().to_owned(),
+            security: c.clone(),
+            slots: Arc::new(Semaphore::new(2)),
+            quota: Arc::new(Semaphore::new(1)),
+        });
+        for (i, path) in [
+            "/.env",
+            "/admin",
+            "/wp-login.php",
+            "/api/v1/keys",
+            "/config.json",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let peer = SocketAddr::from(([127, 0, 0, i as u8 + 1], 1234));
             let res = app
                 .clone()
-                .oneshot(Request::builder().uri(path).body(Body::empty())?)
+                .oneshot(
+                    Request::builder()
+                        .extension(ConnectInfo(peer))
+                        .uri(path)
+                        .body(Body::empty())?,
+                )
                 .await?;
-            assert_eq!(res.status(), Status::NOT_FOUND);
-            assert!(axum::body::to_bytes(res.into_body(), 128).await?.is_empty());
+            assert_eq!(res.status(), Status::OK);
+            assert!(c.blocked(peer.ip()));
+            let bytes = axum::body::to_bytes(res.into_body(), 512).await?;
+            let body = std::str::from_utf8(&bytes)?;
+            assert!(body.contains("CANARY_KEY_ID") && !body.contains("private"));
         }
-        assert_eq!(guard.probes.load(std::sync::atomic::Ordering::Relaxed), 3);
-        for _ in 0..20 {
-            let res = app
-                .clone()
-                .oneshot(Request::builder().uri("/files").body(Body::empty())?)
-                .await?;
-            assert!(res.status().is_client_error());
+        assert_eq!(c.active_tarpits(), 0);
+        for (ip, status) in [
+            (1, Status::FORBIDDEN),
+            (6, Status::OK),
+            (6, Status::OK),
+            (7, Status::FORBIDDEN),
+        ] {
+            let peer = SocketAddr::from(([127, 0, 0, ip], 1234));
+            let req = Request::builder()
+                .extension(ConnectInfo(peer))
+                .uri("/files")
+                .header(header::AUTHORIZATION, "Bearer fixture")
+                .body(Body::empty())?;
+            assert_eq!(app.clone().oneshot(req).await?.status(), status);
         }
-        let req = Request::builder()
-            .uri("/files")
-            .header(header::AUTHORIZATION, "Bearer test")
-            .body(Body::empty())?;
-        assert_eq!(app.oneshot(req).await?.status(), Status::OK);
+        assert!(c.cleared() && c.reason().unwrap().contains("replay"));
+        crate::security::verify_audit(&log)?;
         Ok(())
     }
-
     #[tokio::test]
     async fn token_and_zip() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -421,21 +524,21 @@ mod tests {
         let app = router(Share {
             source: src,
             inbox: tmp.path().to_owned(),
-            token: "secret".into(),
+            security: test_security(),
             slots: Arc::new(Semaphore::new(1)),
             quota: Arc::new(Semaphore::new(1)),
         });
-        for uri in ["/files?t=bad", "/file/1", "/archive", "/upload?name=bad"] {
+        for uri in ["/files?t=bad", "/file/1"] {
             let res = app
                 .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+                .oneshot(request().uri(uri).body(Body::empty())?)
                 .await?;
             assert_eq!(res.status(), Status::UNAUTHORIZED);
         }
         let res = app
             .clone()
             .oneshot(
-                Request::builder()
+                request()
                     .method("POST")
                     .uri("/archive")
                     .body(Body::from("token=secret"))?,
@@ -449,11 +552,11 @@ mod tests {
             .read_to_string(&mut content)?;
         assert_eq!(content, "hello");
         for (name, status) in [
-            ("..%2Fevil", Status::BAD_REQUEST),
             ("report.txt", Status::CREATED),
             ("next.txt", Status::PAYLOAD_TOO_LARGE),
+            ("..%2Fevil", Status::BAD_REQUEST),
         ] {
-            let req = Request::builder()
+            let req = request()
                 .method("POST")
                 .header(header::AUTHORIZATION, "Bearer secret")
                 .uri(format!("/upload?name={name}"))
@@ -464,11 +567,11 @@ mod tests {
         let app = router(Share {
             source: Arc::new(Source::build(tmp.path().join("sample"), 32).await?),
             inbox: tmp.path().to_owned(),
-            token: "secret".into(),
+            security: test_security(),
             slots: Arc::new(Semaphore::new(1)),
             quota: Arc::new(Semaphore::new(512)),
         });
-        let req = Request::builder()
+        let req = request()
             .method("POST")
             .uri("/upload?name=too-big")
             .header(header::AUTHORIZATION, "Bearer secret")
@@ -479,7 +582,7 @@ mod tests {
         );
         std::fs::write(tmp.path().join("sample/hello.txt"), "other")?;
         for route in ["/file/1", "/archive"] {
-            let req = Request::builder()
+            let req = request()
                 .method("POST")
                 .uri(route)
                 .body(Body::from("token=secret"))?;
