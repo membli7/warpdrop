@@ -20,6 +20,8 @@ Toolchain: cargo 1.100.1 and rustc 1.100.1. Commands use the existing lockfile a
 
 ## Historical Linux verification
 
+**Evidence qualification:** These are claims recorded in WORKLOG.md, not independently verified passes in this audit. No matching raw run logs or CI artifacts were found in the searched workspace evidence. See [VERIFICATION.md](VERIFICATION.md) for the source-based assessment.
+
 WORKLOG.md entry 22 records verification against the exact source, tests, manifests and lockfile at `c2e9456`: release build passed, 18 Rust tests and five JavaScript tests passed, and two release processes transferred 3,145,984 byte-identical bytes over loopback. Unattended receipt without `--accept` was rejected, receiver output omitted the pairing code, and an existing destination was preserved.
 
 That record reports zero vulnerability matches and four warnings across 226 packages using RustSec revision `e6a4960f4`. It also records strict Clippy failures on rustls deprecations. These historical results were not rerun on Linux during the current documentation update.

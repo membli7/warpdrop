@@ -1,5 +1,7 @@
 # Security review of Warpdrop 1.0.0-rc.1
 
+**Evidence qualification:** The historical Linux test and advisory results below are documentation reports without independently located run artifacts. They are not proof of current security or successful verification. See [VERIFICATION.md](VERIFICATION.md) for direct source findings, including inherited upload-directory permissions and browser downloads without manifest hash verification.
+
 Review date 2026-12-16. Scope includes the source tree, dependency lockfile and local checks listed in TASK.md. This is a developer review. Native Windows verification remains blocked by Application Control. WORKLOG.md records successful Linux build and test results and a dependency advisory scan for `c2e9456`; these are historical results, not a validation of the later TLS-provider changes at `4461fac`. No independent cryptographic assessment, network penetration test or production sign-off was completed.
 
 ## Release blockers

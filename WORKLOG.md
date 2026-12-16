@@ -1,5 +1,9 @@
 # Warpdrop local continuation
 
+## Evidence qualification from source audit — 2026-12-16
+
+The earlier numbered entries are historical reports, not independently authenticated evidence. The current source-based audit found the implementations and test cases described in VERIFICATION.md, but no matching raw Linux build/test/audit artifacts in the searched workspace evidence. Do not promote the reported c2e9456 results to verified passes based on this file alone. Directly observed current checks remain formatting and five mocked JavaScript tests passing, with Rust compilation blocked by Windows Application Control. See VERIFICATION.md for implemented features, absent capabilities and remaining runtime checks.
+
 ## Current documentation and Windows verification — 2026-12-16
 
 Checked source revision `4461fac` on `review/receiver-consent` with cargo/rustc 1.100.1. Formatting passed. All five browser UI tests passed outside the sandbox after the initial Node test subprocess was blocked with EPERM. Strict Clippy (`--locked --offline --all-targets -- -D warnings`) was blocked by Windows Application Control error 4551 for zstd-sys, including outside the sandbox. All-target tests (`--locked --offline --all-targets --no-fail-fast`) and separate documentation tests (`--locked --offline --doc`) were blocked by the paste build program with the same error. The locked offline release build was blocked by parking_lot_core with error 4551. No application Rust tests ran and no current release binary was produced. cargo-audit is not installed. No host security policy was changed.
