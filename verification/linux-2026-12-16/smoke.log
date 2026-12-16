@@ -1,0 +1,12 @@
+PASS unattended consent, receiver privacy and 3145984 bytes
+PASS collision and byte limit
+PASS UTF-8 text
+PASS HTTPS fingerprint, token rejection, file, ZIP, upload, private inbox and stop
+PASS HTTPS automatic expiry (2 seconds)
+PASS SIGINT and restart 8 chunks resumed, 50335744 bytes
+PASS same-host mDNS discovery and transfer
+PASS terminal yes
+PASS terminal no
+PASS terminal enter
+PASS terminal escape
+PASS terminal timeout

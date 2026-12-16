@@ -1,0 +1,40 @@
+TAP version 13
+# Subtest: Untrusted names are plain text and folder indexes are preserved
+ok 1 - Untrusted names are plain text and folder indexes are preserved
+  ---
+  duration_ms: 91.26794
+  type: 'test'
+  ...
+# Subtest: Single item hides archive and invalid sessions fail closed
+ok 2 - Single item hides archive and invalid sessions fail closed
+  ---
+  duration_ms: 12.398367
+  type: 'test'
+  ...
+# Subtest: Uploads encode names and reject files above the size limit
+ok 3 - Uploads encode names and reject files above the size limit
+  ---
+  duration_ms: 5.305558
+  type: 'test'
+  ...
+# Subtest: An unavailable session sends no dropped file body
+ok 4 - An unavailable session sends no dropped file body
+  ---
+  duration_ms: 9.681356
+  type: 'test'
+  ...
+# Subtest: An expired upload stops the queue and disables subsequent submissions
+ok 5 - An expired upload stops the queue and disables subsequent submissions
+  ---
+  duration_ms: 4.528465
+  type: 'test'
+  ...
+1..5
+# tests 5
+# suites 0
+# pass 5
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 786.533075

@@ -1,0 +1,66 @@
+   Compiling foldhash v0.2.0
+   Compiling either v1.19.0
+   Compiling convert_case v0.10.0
+   Compiling compact_str v0.9.1
+   Compiling hashbrown v0.17.2
+   Compiling itertools v0.14.0
+   Compiling derive_more-impl v2.1.1
+   Compiling indexmap v2.15.0
+   Compiling lru v0.18.5
+   Compiling kasuari v0.4.13
+   Compiling rustix v1.1.6
+   Compiling h2 v0.4.21
+   Compiling strum v0.28.0
+   Compiling derive_more v2.1.1
+   Compiling line-clipping v0.3.8
+   Compiling unicode-truncate v2.0.1
+   Compiling zip v9.9.0
+   Compiling ratatui-core v0.1.2
+   Compiling crossterm v0.29.0
+   Compiling ratatui-widgets v0.3.2
+   Compiling ratatui-crossterm v0.1.2
+   Compiling tempfile v3.27.0
+   Compiling ratatui v0.30.2
+   Compiling hyper v1.13.1
+   Compiling hyper-util v0.1.22
+   Compiling axum-server v0.8.0
+   Compiling axum v0.8.9
+   Compiling warpdrop v1.0.0-rc.1 (/home/membli/warpdrop-check-dec16/probe)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 00s
+     Running unittests src/lib.rs (target/debug/build/warpdrop/a3569573572ecbef/out/warpdrop-a3569573572ecbef)
+
+running 14 tests
+test chunker::tests::reject_unsafe_paths ... ok
+test chunker::tests::reject_symlink_parent ... ok
+test crypto::tests::discovery_tag_matches_sha256_prefix ... ok
+test chunker::tests::malformed_layout_and_existing_destination ... ok
+test chunker::tests::private_staging_and_exclusive_receipt ... ok
+test crypto::tests::rejects_reflected_share ... ok
+test web::tests::token_and_zip ... ok
+test chunker::tests::corruption_and_resume ... ok
+test crypto::tests::words_and_codes ... ok
+test chunker::tests::nested_roundtrip ... ok
+test crypto::tests::rejects_invalid_and_identity_points ... ok
+test crypto::tests::matching_codes ... ok
+test crypto::tests::wrong_code_fails ... ok
+test crypto::tests::tampered_ekm_fails ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running unittests src/main.rs (target/debug/build/warpdrop/14b29e10b17cc9d3/out/warpdrop-14b29e10b17cc9d3)
+
+running 2 tests
+test tui::tests::pairing_display_only_identifies_the_sender_code ... ok
+test cli::tests::arguments ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/loopback.rs (target/debug/build/warpdrop/bfaa622018a103f0/out/loopback-bfaa622018a103f0)
+
+running 3 tests
+test clipboard_and_wrong_code ... ok
+test authenticated_file_consent ... ok
+test interrupted_50_mib_resumes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.01s
+

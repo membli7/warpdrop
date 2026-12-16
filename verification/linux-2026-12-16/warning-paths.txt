@@ -1,0 +1,9 @@
+lru v0.12.5
+└── ratatui v0.29.0
+    └── warpdrop v1.0.0-rc.1 (/home/membli/warpdrop-check-dec16/final)
+paste v1.0.15 (proc-macro)
+└── ratatui v0.29.0
+    └── warpdrop v1.0.0-rc.1 (/home/membli/warpdrop-check-dec16/final)
+rustls-pemfile v2.2.0
+└── axum-server v0.7.3
+    └── warpdrop v1.0.0-rc.1 (/home/membli/warpdrop-check-dec16/final)

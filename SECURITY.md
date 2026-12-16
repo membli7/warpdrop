@@ -13,13 +13,13 @@ This developer review covers the local changes tested in [VERIFICATION.md](VERIF
 ## Changes made during review
 
 - Removed password-derived tags from mDNS advertisements. With 276 distinct words and nine digits only 685,584 codes are possible. Publishing four bytes of SHA-256 supplies a cheap offline guess check. The compatibility helper remains tested and unused in discovery. Direct addressing selects a sender when multiple advertisements are present.
-- Bounded frames, upload bodies, concurrent uploads and download streams, session upload budget and web lifetime. Browser text uses textContent. Responses disallow framing and external resources, suppress referrers and request no storage. Uploaded names cannot select paths or overwrite existing files.
+- Bounded frames, upload bodies, concurrent uploads and download streams, session upload budget and web lifetime. Browser text uses textContent. The HTML shell and authorized responses disallow framing and external resources, suppress referrers and request no storage. Uploaded names cannot select paths or overwrite existing files.
 - Rejected reflected PAKE shares, malformed encodings, reserved filenames, multiple roots, unexpected offsets, ambiguous names, oversized manifests and special permission bits. QUIC, HTTPS file and ZIP paths check each outgoing chunk against the manifest. A stream error may follow earlier verified bytes. Keep shared files unchanged.
 - Added a corruption test for checkpoint recovery and a 50 MiB interrupted loopback test that checks transmitted chunk counts on the second run.
 
 ## Supply chain
 
-See [current advisory evidence](VERIFICATION.md). The direct futures-util dependency reuses the locked version for propagating streaming errors. The historical audit applies only to the older lockfile.
+See [current advisory evidence](VERIFICATION.md). The direct futures-util dependency reuses the previously locked version to propagate streaming errors. Ratatui 0.30.2 and axum-server 0.8.0 remove the old paste and rustls-pemfile dependencies and bring in lru 0.18.5. The historical audit applies only to the older lockfile.
 
 The QUIC builders and signature verifier share the configured rustls provider. The locked rustls 0.23.49 source marks ring::default_provider deprecated since 0.23.48 for missing post-quantum algorithms. The single scoped expectation retains that constructor for compatibility. No provider migration or post-quantum protection is claimed.
 

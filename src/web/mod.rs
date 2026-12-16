@@ -300,7 +300,7 @@ pub async fn serve_with_options(
         slots: Arc::new(Semaphore::new(2)),
         quota: Arc::new(Semaphore::new(512)),
     });
-    let server = axum_server::from_tcp_rustls(listener, tls).serve(service.into_make_service());
+    let server = axum_server::from_tcp_rustls(listener, tls)?.serve(service.into_make_service());
     tokio::select! {r=server=>r?,_=tokio::time::sleep(std::time::Duration::from_secs(seconds))=>{},_=tokio::signal::ctrl_c()=>{}}
     Ok(())
 }

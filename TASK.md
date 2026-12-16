@@ -2,9 +2,25 @@
 
 ## 1.0.0-rc.1 — status on 2026-12-16
 
-Current source revision: `4461fac` on `review/receiver-consent`. Release remains gated. Source completion, historical verification and checks of the current revision are distinct.
+## Verified in Linux
 
-## Current Windows verification
+See [VERIFICATION.md](VERIFICATION.md) for the tested inputs, raw logs and remaining limitations. Linux here means x86-64 Ubuntu under WSL2. The earlier Windows failures below apply to the earlier source. No Windows security settings were changed.
+
+- [x] Format, strict Clippy, locked all-target tests, documentation test command, browser script tests and release build.
+- [x] Release processes for unattended acceptance, collision protection, byte limits, text transfer, SIGINT and resume.
+- [x] Linux pseudoterminal consent using Y, N, Enter, Escape and the full 90-second timeout.
+- [x] Same-host mDNS and HTTPS checks including certificate digest, token rejection, individual and ZIP downloads, uploads and shortened expiry.
+- [x] Run cargo-audit and review warnings. See the dependency section of the verification record.
+
+## Remaining release gates
+
+- [ ] Test native Windows and macOS on permitted hosts. Exercise permissions, hard links, locking support and terminal behavior.
+- [ ] Use two physical machines on a LAN for discovery and transfers, including ambiguous senders and interruptions.
+- [ ] Test QR handling, certificate inspection, form downloads, ZIP, upload limits and default 15-minute expiry on a phone.
+- [ ] Review the custom PAKE independently and obtain interoperable reference vectors. Resolve dependency maintenance and local filesystem risks in SECURITY.md.
+- [ ] Verify packaging, signing and installation before stable release.
+
+## Earlier Windows verification at 4461fac
 
 Toolchain: cargo 1.100.1 and rustc 1.100.1. Commands use the existing lockfile and offline dependency cache. No Windows security policy was changed.
 
@@ -17,26 +33,6 @@ Toolchain: cargo 1.100.1 and rustc 1.100.1. Commands use the existing lockfile a
 | `cargo test --locked --offline --doc` | Blocked by Application Control error 4551 for the paste build program; no documentation tests ran. |
 | `cargo build --locked --offline --release` | Blocked by Application Control error 4551 for the parking_lot_core build program; no current release binary was produced. |
 | `cargo audit --version` | Subcommand not installed; no fresh advisory scan. |
-
-## Historical Linux verification
-
-**Evidence qualification:** These are claims recorded in WORKLOG.md, not independently verified passes in this audit. No matching raw run logs or CI artifacts were found in the searched workspace evidence. See [VERIFICATION.md](VERIFICATION.md) for the source-based assessment.
-
-WORKLOG.md entry 22 records verification against the exact source, tests, manifests and lockfile at `c2e9456`: release build passed, 18 Rust tests and five JavaScript tests passed, and two release processes transferred 3,145,984 byte-identical bytes over loopback. Unattended receipt without `--accept` was rejected, receiver output omitted the pairing code, and an existing destination was preserved.
-
-That record reports zero vulnerability matches and four warnings across 226 packages using RustSec revision `e6a4960f4`. It also records strict Clippy failures on rustls deprecations. These historical results were not rerun on Linux during the current documentation update.
-
-Later commits through `4461fac` change TLS provider initialization and builders, share the configured signature provider, and retain one documented ring-constructor deprecation expectation. The dependency manifest and lockfile are unchanged from `c2e9456`, but the earlier runtime and lint results do not validate these source changes.
-
-## Remaining release gates
-
-- [ ] Run strict Clippy, all-target Rust tests, documentation tests and the release build on an approved host against the current revision. Resolve compiler, lint and test failures.
-- [ ] Run a fresh cargo-audit scan and review its warnings as well as any vulnerability matches.
-- [ ] Verify native Windows and macOS behavior; repeat Linux checks for the current TLS implementation.
-- [ ] Exercise real-terminal Y, N, Enter, Escape and timeout consent, unattended `--accept`, destination collision protection, cancellation and interrupted resume.
-- [ ] Verify mDNS and CLI transfers between physical devices over a LAN.
-- [ ] Confirm HTTPS certificate fingerprints, downloads, ZIP streaming, upload limits and session expiry with a phone. Standalone browser fixtures do not validate the Rust HTTPS server.
-- [ ] Obtain independent PAKE review and reference vectors, address SECURITY.md findings, and validate signed executable distribution before stable release.
 
 ## Bundle and local handoff
 

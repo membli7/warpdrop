@@ -1,10 +1,18 @@
 # Warpdrop local continuation
 
-## Evidence qualification from source audit — 2026-12-16
+## Linux checks and corrections on 2026-12-16
 
-The earlier numbered entries are historical reports, not independently authenticated evidence. The current source-based audit found the implementations and test cases described in VERIFICATION.md, but no matching raw Linux build/test/audit artifacts in the searched workspace evidence. Do not promote the reported c2e9456 results to verified passes based on this file alone. Directly observed current checks remain formatting and five mocked JavaScript tests passing, with Rust compilation blocked by Windows Application Control. See VERIFICATION.md for implemented features, absent capabilities and remaining runtime checks.
+[Verification record](VERIFICATION.md) and [raw transcript](verification/linux-2026-12-16/run.log) supersede earlier status statements for the exact inputs in inputs.sha256. Rustfmt, strict Clippy, 19 Rust tests, the documentation command (zero tests), five Node tests and the locked optimized build passed in Ubuntu WSL2. Windows security settings were unchanged.
 
-## Current documentation and Windows verification — 2026-12-16
+Added Unix private staging and advisory locking, optional receipt size limits, protected browser credential display, fragment-based access, verified streaming, a shorter optional expiry and Linux release-process tests. The first harness could consume a partial sender status line. It now waits for a complete line. Release checks included the 90-second timeout, same-host mDNS, SIGINT and resume, and fingerprint-checked HTTPS. No physical device testing is implied.
+
+The first scan reproduced four warnings across 226 dependencies. Upgrading Ratatui, Crossterm and axum-server cleared them. The new scan covers 238 dependencies with zero vulnerability matches and zero warnings. The tested files were compared with the working tree by SHA-256. Prior numbered entries below retain their historical context.
+
+## Earlier evidence qualification from source audit — 2026-12-16
+
+The earlier numbered entries are historical reports, not independently authenticated evidence. The current source-based audit found the implementations and test cases described in VERIFICATION.md, but no matching raw Linux build/test/audit artifacts in the searched workspace evidence. Do not promote the reported c2e9456 results to verified passes based on this file alone. At that stage the observed checks were formatting and five mocked JavaScript tests passing, with Rust compilation blocked by Windows Application Control. See VERIFICATION.md for implemented features, absent capabilities and remaining runtime checks.
+
+## Earlier documentation and Windows verification — 2026-12-16
 
 Checked source revision `4461fac` on `review/receiver-consent` with cargo/rustc 1.100.1. Formatting passed. All five browser UI tests passed outside the sandbox after the initial Node test subprocess was blocked with EPERM. Strict Clippy (`--locked --offline --all-targets -- -D warnings`) was blocked by Windows Application Control error 4551 for zstd-sys, including outside the sandbox. All-target tests (`--locked --offline --all-targets --no-fail-fast`) and separate documentation tests (`--locked --offline --doc`) were blocked by the paste build program with the same error. The locked offline release build was blocked by parking_lot_core with error 4551. No application Rust tests ran and no current release binary was produced. cargo-audit is not installed. No host security policy was changed.
 

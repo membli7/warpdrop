@@ -1,0 +1,56 @@
+
+$ cargo fmt --all -- --check
+PASS format
+
+$ cargo clippy --locked --all-targets -- -D warnings
+PASS clippy
+    Blocking waiting for file lock on build directory
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.03s
+
+$ cargo test --locked --all-targets --no-fail-fast
+PASS rust
+
+running 3 tests
+test clipboard_and_wrong_code ... ok
+test authenticated_file_consent ... ok
+test interrupted_50_mib_resumes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.01s
+
+
+$ cargo test --locked --doc
+PASS docs
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+   Doc-tests warpdrop
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+$ node --test tests/web-ui.test.mjs
+PASS ui
+# tests 5
+# suites 0
+# pass 5
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 786.533075
+
+$ cargo build --locked --release
+PASS release
+    Finished `release` profile [optimized] target(s) in 0.36s
+
+$ python3 -u tests/linux-smoke.py
+PASS smoke
+PASS HTTPS automatic expiry (2 seconds)
+PASS SIGINT and restart 8 chunks resumed, 50335744 bytes
+PASS same-host mDNS discovery and transfer
+PASS terminal yes
+PASS terminal no
+PASS terminal enter
+PASS terminal escape
+PASS terminal timeout
+Verification exit status 0
