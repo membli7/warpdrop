@@ -614,12 +614,12 @@ pub async fn receive(
     let text = if let Some(out) = out {
         let payload = timeout(IO_TIMEOUT, ctl.recv(MANIFEST, MAX_FRAME)).await??;
         let m: Arc<Manifest> = Arc::new(serde_json::from_slice(&payload)?);
+        p.security.manifest(&m)?;
         ensure!(
             m.chunk_size <= MAX_CHUNK && payload.len() <= m.chunk_size + FRAME_OVERHEAD,
             "oversize manifest"
         );
         drop(payload);
-        p.security.manifest(&m)?;
         m.validate()?;
         let root = m.files.first().context("empty manifest")?;
         let destination = std::path::absolute(&out)?.join(&root.rel_path);

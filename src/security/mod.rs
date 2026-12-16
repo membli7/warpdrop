@@ -272,13 +272,8 @@ impl FailsafeController {
             self.canary.lock().unwrap().is_none(),
             "output already armed"
         );
-        if let Ok(meta) = out.symlink_metadata() {
-            chunker::regular(&meta).map_err(|e| self.trip(e.to_string()))?;
-        }
-        chunker::private_dir(out, true)?;
-        let path = out
-            .canonicalize()?
-            .join(format!(".warpdrop-canary-{}.txt", self.id));
+        let path =
+            chunker::output_root(out, self)?.join(format!(".warpdrop-canary-{}.txt", self.id));
         let expected = blake3::hash(&rand::random::<[u8; 32]>())
             .to_hex()
             .to_string();
@@ -454,6 +449,10 @@ fn readonly(path: &Path) -> Result<()> {
         if meta.is_file() && meta.nlink() > 1 {
             return Ok(());
         }
+    }
+    #[cfg(windows)]
+    if meta.is_file() {
+        return chunker::quarantine_file(path);
     }
     let mut perms = meta.permissions();
     perms.set_readonly(true);

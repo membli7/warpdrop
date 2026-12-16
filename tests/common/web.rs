@@ -96,7 +96,8 @@ impl Web {
                 .stderr(Stdio::piped())
                 .spawn()?,
         );
-        let mut lines = BufReader::new(server.0.stderr.take().unwrap()).lines();
+        // Keep the pipe open for the rest of the CLI startup banner.
+        let mut lines = BufReader::new(server.0.stderr.as_mut().context("missing stderr")?).lines();
         let url = lines
             .by_ref()
             .find_map(|l| l.ok()?.strip_prefix("https://").map(str::to_owned))

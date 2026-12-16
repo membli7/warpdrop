@@ -202,7 +202,9 @@ impl Manifest {
                         && c.len as u64 == (file.size - offset).min(self.chunk_size as u64),
                     "invalid chunk layout"
                 );
-                offset = offset.checked_add(c.len as u64).context("chunk offset overflow")?;
+                offset = offset
+                    .checked_add(c.len as u64)
+                    .context("chunk offset overflow")?;
             }
         }
         ensure!(
@@ -277,7 +279,10 @@ impl Source {
                             len,
                             hash: *blake3::hash(data).as_bytes(),
                         });
-                        entry.size = entry.size.checked_add(len as u64).context("file size overflow")?;
+                        entry.size = entry
+                            .size
+                            .checked_add(len as u64)
+                            .context("file size overflow")?;
                     }
                     entry.hash = *h.finalize().as_bytes();
                     m.total_bytes = m
@@ -302,7 +307,10 @@ impl Source {
         let root = self.root.clone();
         spawn_blocking(move || {
             let c = m.chunks.get(index).context("bad index")?;
-            let path = checked(&root, &m.files.get(c.file).context("bad file index")?.rel_path)?;
+            let path = checked(
+                &root,
+                &m.files.get(c.file).context("bad file index")?.rel_path,
+            )?;
             let raw = read_at(&path, c)?;
             ensure!(valid(&raw, c), "source changed");
             if compress {
@@ -317,11 +325,19 @@ impl Source {
     }
 }
 
-fn read_at(path: &Path, c: &Chunk) -> Result<Vec<u8>> {
+fn check_range(c: &Chunk, size: u64) -> Result<()> {
     ensure!((1..=MAX_CHUNK).contains(&c.len), "invalid chunk length");
-    let end = c.offset.checked_add(c.len as u64).context("chunk offset overflow")?;
+    let end = c
+        .offset
+        .checked_add(c.len as u64)
+        .context("chunk offset overflow")?;
+    ensure!(end <= size && end <= i64::MAX as u64, "chunk outside file");
+    Ok(())
+}
+
+fn read_at(path: &Path, c: &Chunk) -> Result<Vec<u8>> {
     let mut f = guarded::open(path, false, false)?;
-    ensure!(end <= f.metadata()?.len(), "chunk outside file");
+    check_range(c, f.metadata()?.len())?;
     f.seek(SeekFrom::Start(c.offset))?;
     let mut data = vec![0; c.len];
     f.read_exact(&mut data)?;
@@ -329,6 +345,33 @@ fn read_at(path: &Path, c: &Chunk) -> Result<Vec<u8>> {
 }
 fn valid(data: &[u8], c: &Chunk) -> bool {
     data.len() == c.len && blake3::hash(data).as_bytes() == &c.hash
+}
+
+// Check ancestors before creating anything, including the canary.
+pub(crate) fn output_root(out: &Path, security: &FailsafeController) -> Result<PathBuf> {
+    let absolute = std::path::absolute(out)?;
+    let ancestors: Vec<_> = absolute.ancestors().collect();
+    for path in ancestors.into_iter().rev() {
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                regular(&meta).map_err(|e| security.trip(format!("unsafe destination: {e}")))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    private_dir(out, true)?;
+    let root = out.canonicalize()?;
+    check_root(&root, security)?;
+    Ok(root)
+}
+
+fn check_root(root: &Path, security: &FailsafeController) -> Result<()> {
+    let meta = root.symlink_metadata()?;
+    if regular(&meta).is_err() || !meta.is_dir() || root.canonicalize()? != root {
+        return Err(security.trip("unsafe destination root"));
+    }
+    Ok(())
 }
 
 pub(crate) fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
@@ -339,6 +382,17 @@ pub(crate) fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.recursive(recursive).create(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn quarantine_file(path: &Path) -> Result<()> {
+    let original = guarded::open(path, false, false)?;
+    guarded::single_link(&original)?;
+    let file = guarded::attributes(path, Some(&original))?;
+    let mut permissions = file.metadata()?.permissions();
+    permissions.set_readonly(true);
+    file.set_permissions(permissions)?;
+    Ok(())
 }
 
 pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
@@ -388,11 +442,7 @@ impl Receiver {
             let _guard = security.writing()?;
             security.manifest(&manifest)?;
             manifest.validate()?;
-            if let Ok(meta) = out.symlink_metadata() {
-                regular(&meta).map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
-            }
-            private_dir(&out, true)?;
-            let root = out.canonicalize()?;
+            let root = output_root(&out, &security)?;
             #[cfg(unix)]
             let lock = {
                 let dir = guarded::directory(&root)?;
@@ -423,13 +473,19 @@ impl Receiver {
             if resume {
                 let mut checkpoint = guarded::open(&state, false, false)?;
                 guarded::single_link(&checkpoint).map_err(|e| security.trip(e.to_string()))?;
-                ensure!(checkpoint.metadata()?.len() == 32 + bits.len() as u64, "invalid state size");
+                ensure!(
+                    checkpoint.metadata()?.len() == 32 + bits.len() as u64,
+                    "invalid state size"
+                );
                 let mut stored = [0; 32];
                 checkpoint.read_exact(&mut stored)?;
                 ensure!(stored == digest, "wrong checkpoint");
                 checkpoint.read_exact(&mut bits)?;
                 let used = manifest.chunks.len() % 8;
-                ensure!(used == 0 || bits.last().is_some_and(|b| b >> used == 0), "invalid bitmap padding");
+                ensure!(
+                    used == 0 || bits.last().is_some_and(|b| b >> used == 0),
+                    "invalid bitmap padding"
+                );
                 security.track(&state);
                 security.track(&staging);
             } else {
@@ -438,7 +494,12 @@ impl Receiver {
                 security.track(&staging);
                 save(&state, &digest, &bits, &security)?;
             }
-            regular(&staging.symlink_metadata()?)?;
+            // A crash after removing the empty staging directory can leave the
+            // final checkpoint behind. Published files are reverified below.
+            if resume && !staging.try_exists()? {
+                guarded::mkdir(&staging)?;
+            }
+            regular(&staging.symlink_metadata()?).map_err(|e| security.trip(e.to_string()))?;
             ensure!(staging.is_dir(), "invalid staging path");
             #[cfg(unix)]
             if resume {
@@ -467,10 +528,11 @@ impl Receiver {
                     if part.symlink_metadata().is_ok() {
                         // Crash between linking a verified file and removing its staging name.
                         check_staging(&security, &part)?;
-                        guarded::check_link_pair(&file, &part)?;
+                        guarded::check_link_pair(&file, &part)
+                            .map_err(|e| security.trip(e.to_string()))?;
                         guarded::remove(&part, false)?;
                     }
-                    guarded::single_link(&file)?;
+                    guarded::single_link(&file).map_err(|e| security.trip(e.to_string()))?;
                     existing.insert(i);
                     continue;
                 }
@@ -533,6 +595,7 @@ impl Receiver {
             .get(index)
             .context("bad chunk index")?
             .clone();
+        self.security.live()?;
         if self.has(index) {
             return Ok(true);
         }
@@ -540,14 +603,17 @@ impl Receiver {
         let size = self.manifest.files[c.file].size;
         let security = self.security.clone();
         let ok = spawn_blocking(move || -> Result<bool> {
+            check_range(&c, size)?;
             if bytes.len() > c.len {
                 return Ok(false);
             }
             let data = if compressed {
                 // Only accept one frame. Bound both output and decoder history.
-                if zstd::zstd_safe::find_frame_compressed_size(&bytes) != Ok(bytes.len())
-                    || !matches!(zstd::zstd_safe::get_frame_content_size(&bytes),
-                        Ok(None) | Ok(Some(_)) if zstd::zstd_safe::get_frame_content_size(&bytes).ok().flatten().is_none_or(|size| size == c.len as u64))
+                let Ok(declared) = zstd::zstd_safe::get_frame_content_size(&bytes) else {
+                    return Ok(false);
+                };
+                if declared.is_some_and(|size| size != c.len as u64)
+                    || zstd::zstd_safe::find_frame_compressed_size(&bytes) != Ok(bytes.len())
                 {
                     return Ok(false);
                 }
@@ -568,7 +634,9 @@ impl Receiver {
             check_staging(&security, &path)?;
             let mut f = guarded::open(&path, true, false)?;
             guarded::single_link(&f).map_err(|e| security.trip(e.to_string()))?;
-            ensure!(f.metadata()?.len() == size, "partial size changed");
+            if f.metadata()?.len() != size {
+                return Err(security.trip("partial size changed"));
+            }
             f.seek(SeekFrom::Start(c.offset))?;
             f.write_all(&data)?;
             f.sync_data()?;
@@ -603,34 +671,38 @@ impl Receiver {
                     .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
                 security.live()?;
                 if self.existing.contains(&i) {
-                    guarded::single_link(&verified_file(&dst, e)?)?;
+                    guarded::single_link(&verified_file(&dst, e)?)
+                        .map_err(|e| security.trip(e.to_string()))?;
                     continue;
                 }
                 check_staging(security, &part)?;
                 let file = verified_file(&part, e)?;
                 security.check_canary()?;
+                guarded::single_link(&file).map_err(|e| security.trip(e.to_string()))?;
                 guarded::publish(&file, &part, &dst)?;
                 let published = verified_file(&dst, e)?;
-                guarded::check_link_pair(&published, &part)?;
+                guarded::check_link_pair(&published, &part)
+                    .map_err(|e| security.trip(e.to_string()))?;
                 guarded::remove(&part, false)?;
-                guarded::single_link(&published)?;
+                guarded::single_link(&published).map_err(|e| security.trip(e.to_string()))?;
+                #[cfg(windows)]
+                let published = guarded::attributes(&dst, Some(&published))?;
                 set_mode(&published, e.mode)?;
             }
-            for (i,e) in self.manifest.files.iter().enumerate().rev() {
-                if !e.directory || self.existing.contains(&i) {
+            for (i, e) in self.manifest.files.iter().enumerate().rev() {
+                if !e.directory {
                     continue;
                 }
                 security.live()?;
                 let path = checked(&self.root, &e.rel_path)
                     .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
+                if self.existing.contains(&i) {
+                    continue;
+                }
                 #[cfg(unix)]
                 set_mode(&guarded::directory(&path)?, e.mode)?;
-                #[cfg(not(unix))]
-                {
-                    let mut perms = path.symlink_metadata()?.permissions();
-                    perms.set_readonly(e.mode & 0o200 == 0);
-                    fs::set_permissions(path, perms)?;
-                }
+                #[cfg(windows)]
+                set_mode(&guarded::attributes(&path, None)?, e.mode)?;
             }
             security.check_canary()?;
             guarded::remove(&self.staging, true)?;
@@ -656,15 +728,24 @@ fn set_mode(file: &File, mode: u32) -> Result<()> {
 
 fn verified_file(path: &Path, entry: &Entry) -> Result<File> {
     let mut f = guarded::open(path, false, false)?;
-    ensure!(f.metadata()?.len() == entry.size, "whole file size mismatch");
+    ensure!(
+        f.metadata()?.len() == entry.size,
+        "whole file size mismatch"
+    );
     let mut h = blake3::Hasher::new();
     let count = std::io::copy(&mut (&mut f).take(entry.size), &mut h)?;
-    ensure!(count == entry.size && f.metadata()?.len() == entry.size && h.finalize().as_bytes() == &entry.hash, "whole file hash mismatch");
+    ensure!(
+        count == entry.size
+            && f.metadata()?.len() == entry.size
+            && h.finalize().as_bytes() == &entry.hash,
+        "whole file hash mismatch"
+    );
     Ok(f)
 }
 
 fn check_staging(security: &Controller, path: &Path) -> Result<()> {
     let dir = path.parent().context("staging directory missing")?;
+    check_root(dir.parent().context("missing output")?, security)?;
     for p in [dir, path] {
         regular(&p.symlink_metadata()?)
             .map_err(|e| security.trip(format!("unsafe staging path: {e}")))?;
@@ -673,17 +754,33 @@ fn check_staging(security: &Controller, path: &Path) -> Result<()> {
     Ok(())
 }
 fn save(path: &Path, digest: &Digest, bits: &[u8], security: &Controller) -> Result<()> {
-    security.live()?;
+    security.check_canary()?;
+    check_root(path.parent().context("missing output")?, security)?;
+    match path.symlink_metadata() {
+        Ok(meta) => {
+            regular(&meta).map_err(|e| security.trip(format!("unsafe checkpoint: {e}")))?;
+            ensure!(meta.is_file(), "invalid state path");
+            let state = guarded::open(path, false, false)?;
+            guarded::single_link(&state).map_err(|e| security.trip(e.to_string()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let tmp = path.with_extension(format!("tmp-{:032x}", rand::random::<u128>()));
     let mut f = guarded::open(&tmp, true, true)?;
     security.track(&tmp);
-    f.write_all(digest)?;
-    f.write_all(bits)?;
-    f.sync_all()?;
-    drop(f);
-    guarded::replace_state(&tmp, path)?;
-    security.untrack(&tmp);
-    Ok(())
+    let result = (|| -> Result<()> {
+        f.write_all(digest)?;
+        f.write_all(bits)?;
+        f.sync_all()?;
+        drop(f);
+        security.check_canary()?;
+        guarded::replace_state(&tmp, path)
+    })();
+    if result.is_ok() || guarded::remove(&tmp, false).is_ok() {
+        security.untrack(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]

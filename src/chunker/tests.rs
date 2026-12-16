@@ -132,3 +132,252 @@ async fn private_staging_and_exclusive_receipt() -> Result<()> {
     Receiver::open(out, m).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn resume_rechecks_forged_bits_and_rejects_corrupt_state() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"abcdefgh")?;
+    let m = Source::build(src, 4).await?.manifest;
+    let out = tmp.path().join("out");
+    let mut r = Receiver::open(out.clone(), m.clone()).await?;
+    assert!(r.write(0, false, b"abcd".to_vec()).await?);
+    r.checkpoint().await?;
+    let state = r.state.clone();
+    let part = r.staging.join("0");
+    drop(r);
+    let mut data = fs::read(&state)?;
+    data[32] = 3;
+    fs::write(&state, &data)?;
+    let r = Receiver::open(out.clone(), m.clone()).await?;
+    assert_eq!(r.bitmap(), &[1]);
+    drop(r);
+    data[32] = 0x80;
+    fs::write(&state, &data)?;
+    assert!(Receiver::open(out.clone(), m.clone()).await.is_err());
+    data[32] = 1;
+    data[0] ^= 1;
+    fs::write(&state, &data)?;
+    assert!(Receiver::open(out.clone(), m.clone()).await.is_err());
+    data[0] ^= 1;
+    fs::write(&state, &data)?;
+    fs::write(part, b"short")?;
+    assert!(Receiver::open(out.clone(), m).await.is_err());
+    assert!(!out.join("item").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_zstd_and_whole_file_verification() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, [7; 1024])?;
+    let m = Source::build(src, 1024).await?.manifest;
+    let out = tmp.path().join("out");
+    let mut r = Receiver::open(out.clone(), m).await?;
+    let bomb = zstd::bulk::compress(&vec![7; 1 << 20], 1)?;
+    assert!(bomb.len() < 1024);
+    assert!(!r.write(0, true, bomb).await?);
+    let valid = zstd::bulk::compress(&[7; 1024], 1)?;
+    let mut trailing = valid.clone();
+    trailing.extend(zstd::bulk::compress(&[], 1)?);
+    assert!(!r.write(0, true, trailing).await?);
+    assert!(!r.has(0));
+    assert!(r.write(0, true, valid).await?);
+    fs::write(r.staging.join("0"), [8; 1024])?;
+    assert!(r.finish().await.is_err());
+    assert!(!out.join("item").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_offsets_and_sizes_are_rejected() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"ab")?;
+    let mut source = Source::build(src, 2).await?;
+    let m = Arc::make_mut(&mut source.manifest);
+    m.chunks[0].offset = u64::MAX;
+    assert!(m.validate().is_err());
+    assert!(source.read(0, false).await.is_err());
+    let m = Arc::make_mut(&mut source.manifest);
+    m.chunks[0].offset = 0;
+    m.chunks[0].len = usize::MAX;
+    assert!(m.validate().is_err());
+    assert!(source.read(0, false).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn hard_linked_partial_is_never_written_or_resumed() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"good")?;
+    let m = Source::build(src, 4).await?.manifest;
+    let out = tmp.path().join("out");
+    let mut r = Receiver::open(out.clone(), m.clone()).await?;
+    let outside = tmp.path().join("outside");
+    let part = r.staging.join("0");
+    fs::write(&outside, b"safe")?;
+    fs::remove_file(&part)?;
+    fs::hard_link(&outside, &part)?;
+    assert!(r.write(0, false, b"good".to_vec()).await.is_err());
+    drop(r);
+    assert!(Receiver::open(out, m).await.is_err());
+    assert_eq!(fs::read(outside)?, b"safe");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_swap_cannot_redirect_publication() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("folder");
+    fs::create_dir(&src)?;
+    fs::write(src.join("item"), b"good")?;
+    let out = tmp.path().join("out");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside)?;
+    let m = Source::build(src, 4).await?.manifest;
+    let mut r = Receiver::open(out.clone(), m).await?;
+    assert!(r.write(0, false, b"good".to_vec()).await?);
+    let dst = checked(&r.root, "folder/item")?;
+    let part = r.staging.join("1");
+    let file = verified_file(&part, &r.manifest.files[1])?;
+    fs::remove_dir(out.join("folder"))?;
+    std::os::unix::fs::symlink(&outside, out.join("folder"))?;
+    assert!(guarded::publish(&file, &part, &dst).is_err());
+    assert!(r.finish().await.is_err());
+    assert!(!outside.join("item").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_published_file_keeps_its_permissions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"same")?;
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o755))?;
+    let m = Source::build(src, 4).await?.manifest;
+    let out = tmp.path().join("out");
+    let r = Receiver::open(out.clone(), m.clone()).await?;
+    fs::remove_file(r.staging.join("0"))?;
+    drop(r);
+    let dst = out.join("item");
+    fs::write(&dst, b"same")?;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))?;
+    let r = Receiver::open(out, m).await?;
+    assert!(r.has(0));
+    r.finish().await?;
+    assert_eq!(mode(&dst.metadata()?), 0o600);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failsafe_precedes_layout_validation_and_output_creation() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"abc")?;
+    let m = Source::build(src, 2).await?.manifest;
+    let out = tmp.path().join("out");
+    for name in [
+        "x/../y",
+        r"x\../y",
+        "D:relative",
+        "D:/root",
+        "//host/share",
+        r"\\?\C:\foo",
+        "/root",
+    ] {
+        let mut bad = (*m).clone();
+        bad.files[0].rel_path = name.into();
+        let c = FailsafeController::ephemeral();
+        assert!(
+            Receiver::open_protected(out.clone(), Arc::new(bad), c.clone())
+                .await
+                .is_err()
+        );
+        assert!(c.reason().unwrap().contains("unsafe rel_path"));
+        assert!(c.live().is_err());
+        assert!(!out.exists());
+    }
+    for total in [0, 3] {
+        let mut bad = (*m).clone();
+        bad.total_bytes = total;
+        let c = FailsafeController::new(2, &tmp.path().join(format!("audit-{total}")), false)?;
+        assert!(
+            Receiver::open_protected(out.clone(), Arc::new(bad), c.clone())
+                .await
+                .is_err()
+        );
+        assert!(c.reason().unwrap().contains("--max-bytes"));
+        assert!(c.live().is_err());
+        assert!(!out.exists());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_output_ancestor_and_checkpoint_trip_before_writing() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir()?;
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&outside)?;
+    let link = tmp.path().join("link");
+    symlink(&outside, &link)?;
+    let c = FailsafeController::ephemeral();
+    assert!(c.arm(&link.join("new")).is_err());
+    assert!(c.live().is_err());
+    assert!(!outside.join("new").exists());
+
+    let src = tmp.path().join("item");
+    fs::write(&src, b"abc")?;
+    let m = Source::build(src.clone(), 2).await?.manifest;
+    let mut r = Receiver::open(tmp.path().join("out"), m).await?;
+    fs::remove_file(&r.state)?;
+    symlink(&src, &r.state)?;
+    assert!(r.checkpoint().await.is_err());
+    assert!(r.security.live().is_err());
+    assert!(r.state.is_symlink());
+    assert_eq!(fs::read(src)?, b"abc");
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_rejects_truncated_partial_without_extending_it() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"abcd")?;
+    let m = Source::build(src, 2).await?.manifest;
+    let mut r = Receiver::open(tmp.path().join("out"), m).await?;
+    let part = r.staging.join("0");
+    fs::write(&part, b"a")?;
+    assert!(r.write(1, false, b"cd".to_vec()).await.is_err());
+    assert_eq!(fs::read(part)?, b"a");
+    assert!(!r.has(1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resume_after_staging_cleanup_rechecks_published_file() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"done")?;
+    let m = Source::build(src, 4).await?.manifest;
+    let out = tmp.path().join("out");
+    let mut r = Receiver::open(out.clone(), m.clone()).await?;
+    assert!(r.write(0, false, b"done".to_vec()).await?);
+    r.checkpoint().await?;
+    fs::rename(r.staging.join("0"), out.join("item"))?;
+    fs::remove_dir(&r.staging)?;
+    drop(r);
+    let r = Receiver::open(out.clone(), m).await?;
+    assert!(r.has(0));
+    r.finish().await?;
+    assert_eq!(fs::read(out.join("item"))?, b"done");
+    assert_eq!(fs::read_dir(out)?.count(), 1);
+    Ok(())
+}

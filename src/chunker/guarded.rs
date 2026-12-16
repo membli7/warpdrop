@@ -2,14 +2,17 @@
 //! symlink. Callers supply canonical roots and sanitized relative paths.
 use super::regular;
 use anyhow::{ensure, Context, Result};
-use std::{fs::File, path::Path};
-#[cfg(not(unix))]
-use std::fs;
 #[cfg(unix)]
 use rustix::fs::{self as at, AtFlags, Mode, OFlags};
+#[cfg(not(unix))]
+use std::fs;
+use std::{fs::File, path::Path};
 
 #[cfg(unix)]
-const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+const DIR: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 #[cfg(unix)]
 pub(super) fn directory(path: &Path) -> Result<File> {
@@ -28,8 +31,10 @@ pub(super) fn directory(path: &Path) -> Result<File> {
 
 #[cfg(unix)]
 fn parent(path: &Path) -> Result<(File, &std::ffi::OsStr)> {
-    Ok((directory(path.parent().context("missing directory")?)?,
-        path.file_name().context("missing filename")?))
+    Ok((
+        directory(path.parent().context("missing directory")?)?,
+        path.file_name().context("missing filename")?,
+    ))
 }
 
 pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
@@ -37,7 +42,11 @@ pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
     let file: File = {
         let (dir, name) = parent(path)?;
         let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-        flags |= if write { OFlags::WRONLY } else { OFlags::RDONLY };
+        flags |= if write {
+            OFlags::WRONLY
+        } else {
+            OFlags::RDONLY
+        };
         if create {
             flags |= OFlags::CREATE | OFlags::EXCL;
         }
@@ -51,7 +60,11 @@ pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
             use std::os::windows::fs::OpenOptionsExt;
             options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
         }
-        options.read(!write).write(write).create_new(create).open(path)?
+        options
+            .read(!write)
+            .write(write)
+            .create_new(create)
+            .open(path)?
     };
     let meta = file.metadata()?;
     regular(&meta)?;
@@ -59,15 +72,65 @@ pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn single_link(file: &File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(file.metadata()?.nlink() == 1, "hard-linked file");
+#[derive(PartialEq)]
+struct FileId {
+    volume: u64,
+    index: u64,
+    links: u64,
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> Result<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(FileId {
+        volume: meta.dev(),
+        index: meta.ino(),
+        links: meta.nlink(),
+    })
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns a live handle and info is writable for the duration of this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
     }
-    #[cfg(not(unix))]
-    regular(&file.metadata()?)?;
+    Ok(FileId {
+        volume: info.dwVolumeSerialNumber.into(),
+        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        links: info.nNumberOfLinks.into(),
+    })
+}
+
+pub(super) fn single_link(file: &File) -> Result<()> {
+    ensure!(identity(file)?.links == 1, "hard-linked file");
     Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn attributes(path: &Path, original: Option<&File>) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    regular(&file.metadata()?)?;
+    if let Some(original) = original {
+        ensure!(
+            identity(original)? == identity(&file)?,
+            "published file changed"
+        );
+    } else {
+        ensure!(file.metadata()?.is_dir(), "expected directory");
+    }
+    Ok(file)
 }
 
 pub(super) fn mkdir(path: &Path) -> Result<()> {
@@ -85,7 +148,12 @@ pub(super) fn replace_state(tmp: &Path, path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         let (dir, name) = parent(path)?;
-        at::renameat(&dir, tmp.file_name().context("missing temporary name")?, &dir, name)?;
+        at::renameat(
+            &dir,
+            tmp.file_name().context("missing temporary name")?,
+            &dir,
+            name,
+        )?;
         dir.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -97,11 +165,19 @@ pub(super) fn remove(path: &Path, is_dir: bool) -> Result<()> {
     #[cfg(unix)]
     {
         let (dir, name) = parent(path)?;
-        let flags = if is_dir { AtFlags::REMOVEDIR } else { AtFlags::empty() };
+        let flags = if is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
         at::unlinkat(dir, name, flags)?;
     }
     #[cfg(not(unix))]
-    if is_dir { fs::remove_dir(path)?; } else { fs::remove_file(path)?; }
+    if is_dir {
+        fs::remove_dir(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
     Ok(())
 }
 
@@ -109,14 +185,13 @@ pub(super) fn remove(path: &Path, is_dir: bool) -> Result<()> {
 // the staging name changes. Never fall back to an unchecked path on failure.
 pub(super) fn publish(file: &File, part: &Path, dst: &Path) -> Result<()> {
     single_link(file)?;
+    ensure!(
+        identity(file)? == identity(&open(part, false, false)?)?,
+        "staging file changed"
+    );
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         let (dir, name) = parent(dst)?;
-        let (staging, source) = parent(part)?;
-        let original = file.metadata()?;
-        let current = at::statat(&staging, source, AtFlags::SYMLINK_NOFOLLOW)?;
-        ensure!(current.st_dev == original.dev() && current.st_ino == original.ino(), "staging file changed");
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -124,10 +199,21 @@ pub(super) fn publish(file: &File, part: &Path, dst: &Path) -> Result<()> {
             at::linkat(at::CWD, fd, &dir, name, AtFlags::SYMLINK_FOLLOW)?;
         }
         #[cfg(not(target_os = "linux"))]
-        at::linkat(staging, source, &dir, name, AtFlags::empty())?;
+        {
+            let (staging, source) = parent(part)?;
+            at::linkat(staging, source, &dir, name, AtFlags::empty())?;
+        }
     }
     #[cfg(not(unix))]
     fs::hard_link(part, dst)?;
     Ok(())
 }
 
+pub(super) fn check_link_pair(file: &File, part: &Path) -> Result<()> {
+    let id = identity(file)?;
+    ensure!(
+        id.links == 2 && id == identity(&open(part, false, false)?)?,
+        "unexpected staging links"
+    );
+    Ok(())
+}
