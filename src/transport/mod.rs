@@ -114,10 +114,17 @@ fn transport(limit: usize) -> Arc<quinn::TransportConfig> {
         .keep_alive_interval(Some(Duration::from_secs(5)));
     Arc::new(t)
 }
+fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .context("TLS provider must be initialized before opening an endpoint")
+}
+
 pub fn listen(port: u16) -> Result<Endpoint> {
     let cert = rcgen::generate_simple_self_signed(vec!["warpdrop.local".into()])?;
     let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-    let mut tls = rustls::ServerConfig::builder()
+    let mut tls = rustls::ServerConfig::builder_with_provider(tls_provider()?)
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert.cert.der().clone()], key.into())?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
@@ -132,7 +139,7 @@ pub fn listen(port: u16) -> Result<Endpoint> {
 // Certificate identity is replaced by the exporter-bound PAKE. TLS signatures
 // are still mandatory and no application metadata is sent before confirmation.
 #[derive(Debug)]
-struct Ephemeral;
+struct Ephemeral(Arc<rustls::crypto::CryptoProvider>);
 impl ServerCertVerifier for Ephemeral {
     fn verify_server_cert(
         &self,
@@ -154,7 +161,7 @@ impl ServerCertVerifier for Ephemeral {
             msg,
             cert,
             sig,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &self.0.signature_verification_algorithms,
         )
     }
     fn verify_tls13_signature(
@@ -167,7 +174,7 @@ impl ServerCertVerifier for Ephemeral {
             msg,
             cert,
             sig,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &self.0.signature_verification_algorithms,
         )
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
@@ -176,9 +183,11 @@ impl ServerCertVerifier for Ephemeral {
 }
 fn client(streams: usize) -> Result<Endpoint> {
     ensure!((1..=32).contains(&streams), "streams must be 1..32");
-    let mut tls = rustls::ClientConfig::builder()
+    let provider = tls_provider()?;
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Ephemeral))
+        .with_custom_certificate_verifier(Arc::new(Ephemeral(provider)))
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
