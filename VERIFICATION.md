@@ -1,5 +1,13 @@
 # Linux verification for Warpdrop 1.0.0-rc.1
 
+## Phone encryption and decoy checks
+
+The [latest Linux run](verification/linux-security-2026-12-16/run.log) passed 20 Rust and five JavaScript tests, formatting, strict Clippy, the documentation command (zero examples), release build and process checks. [Cargo audit](verification/linux-security-2026-12-16/audit.json) reported zero matches and warnings for 238 dependencies. [Release SHA-256](verification/linux-security-2026-12-16/release.sha256) supersedes the previous binary hashes.
+
+The [local encrypted test](verification/linux-security-2026-12-16/phone.log) runs the actual phone script using Node Web Crypto and a minimal simulated DOM. It checks decoy counters, access denial, file contents, return encryption, tamper, reflection, plaintext and replay rejection, and one matching saved file through pinned Warpdrop HTTPS. The recorded counters are synthetic test events. No public tunnel was opened by these checks. Android and the encrypted public route remain unverified. The earlier public endpoint checks predate payload encryption.
+
+Compare [Rust and test inputs](verification/linux-security-2026-12-16/inputs.sha256) and [helper inputs](verification/linux-security-2026-12-16/helper-inputs.sha256) using sha256sum -c from the project root.
+
 ## Downloads update
 
 The [updated run](verification/linux-downloads-2026-12-16/run.log) supersedes the earlier release hash and inputs below. [New input hashes](verification/linux-downloads-2026-12-16/inputs.sha256), [release hash](verification/linux-downloads-2026-12-16/release.sha256), [smoke log](verification/linux-downloads-2026-12-16/smoke.log) and [audit](verification/linux-downloads-2026-12-16/audit.json) cover the Downloads/Warpdrop defaults, UTF-8 text uploads and loopback option. All 19 Rust and five JavaScript tests passed. The automated smoke test overrides the Downloads parent inside a temporary directory. A separate WSL check resolved /mnt/c/Users/ADMIN/Downloads/Warpdrop. The optional phone helper in tools is outside the automated Rust suite.

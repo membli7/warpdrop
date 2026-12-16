@@ -2,6 +2,14 @@
 
 This developer review covers the local changes tested in [VERIFICATION.md](VERIFICATION.md). Earlier WORKLOG entries describe other snapshots. No independent cryptographic assessment or production sign-off has been completed.
 
+## Phone test and monitoring boundaries
+
+The optional Cloudflare test gateway exposes only a generated sample. The OS random source supplies two independent 256-bit keys in the QR fragment. The page clears the fragment and sends a SHA-256 digest of the key material as its bearer credential. The local Warpdrop token stays on the computer. The gateway seals the download once. The page uses a fresh random 96-bit nonce on each return. Both directions authenticate distinct labels with 128-bit AES-GCM tags. Only one matching authenticated return can reach storage. The gateway limits concurrent handlers to eight and sets an eight-second socket timeout.
+
+This protects file bytes from passive inspection at the proxy. The proxy can still observe request timing, sizes and the derived bearer token. A malicious or compromised web delivery path can replace JavaScript and capture keys. The desktop check of the public page cannot authenticate future responses on the phone. Keep this feature synthetic-only. Files saved to Downloads are plaintext. Ordinary direct LAN web sessions continue to use TLS and bearer access. Never bypass a certificate warning for sensitive data.
+
+The existing web listeners recognize three decoy paths and count rejected requests. Reports contain session counts without request contents. Counts are sampled at powers of two. These alerts cannot detect traffic to other devices, establish malicious intent or prevent network flooding. No additional network listener is required for the decoys.
+
 ## Release blockers
 
 1. **High, unverified authentication protocol.** The custom Ristretto construction derives role masks by hashing distinct labels to group points. Its SHA-256 transcript includes the ordered public messages, unmasked DH product and password scalar. HKDF uses the QUIC exporter as salt. HMAC confirmations use separate sender and receiver labels. Only successful confirmation permits application data. The TLS verifier checks signatures but delegates peer identity to this exchange. Any future path around that exchange would break authentication. Obtain independent review and interoperable test vectors before using sensitive data. This construction does not claim RFC 9382 wire compatibility.

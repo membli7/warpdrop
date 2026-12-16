@@ -238,12 +238,12 @@ def public_check(url, protected):
         except (OSError, ValueError, http.client.HTTPException) as err:
             print(type(err).__name__,str(err)[:120],file=sys.stderr,flush=True)
             time.sleep(2)
-    raise RuntimeError("Public TLS or listing check failed")
+    raise RuntimeError("Public TLS or encrypted sample check failed")
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--public-synthetic-test"]:
-        sys.exit("Explicit --public-synthetic-test required")
+    if sys.stdout.isatty() or sys.argv[1:] != ["--public-synthetic-test"]:
+        sys.exit("Launch via tools/phone-test.cjs --public-synthetic-test")
     home = Path.home() / "warpdrop-check-dec16"
     binary = Path(__file__).resolve().parents[1] / "target/linux-x86_64/warpdrop"
     with tempfile.TemporaryDirectory() as tmp:

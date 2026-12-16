@@ -1,0 +1,5 @@
+47611fbdca78461be5d9cd25aad20fd444ed946ceeb9366b2c3b8a593b3c5abd  tools/check-phone.mjs
+25c2c1c3b60fddb8c241c8fe9bd12124c90bd976e10ae2e04c2c943db3537c36  tools/check-phone.py
+6fb8ad246dad393ecb3dea99088c79b12daac0839e065fb8e1b4c39b924fcfb7  tools/phone-encrypted.html
+929dd1f8d2d7a0b65d374af7592215596ccb918a0711f95303e8eed393966c9c  tools/phone-test.cjs
+66359fe44a617cfb55fbe9314d813ab4f9b6dee269d1864dc2b404ba4ee739cb  tools/phone-test.py

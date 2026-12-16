@@ -3,3 +3,4 @@ Cargo.lock text eol=lf
 src/** text eol=lf
 tests/** text eol=lf
 verification/** text eol=lf
+tools/** text eol=lf

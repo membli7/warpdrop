@@ -1,0 +1,40 @@
+   Compiling warpdrop v1.0.0-rc.1 (/home/membli/warpdrop-check-dec16/guarded)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.76s
+     Running unittests src/lib.rs (target/debug/build/warpdrop/a3569573572ecbef/out/warpdrop-a3569573572ecbef)
+
+running 15 tests
+test chunker::tests::reject_symlink_parent ... ok
+test chunker::tests::reject_unsafe_paths ... ok
+test crypto::tests::discovery_tag_matches_sha256_prefix ... ok
+test chunker::tests::private_staging_and_exclusive_receipt ... ok
+test chunker::tests::malformed_layout_and_existing_destination ... ok
+test chunker::tests::corruption_and_resume ... ok
+test chunker::tests::nested_roundtrip ... ok
+test web::tests::decoys_do_not_expose_files_or_lock_out_valid_clients ... ok
+test web::tests::token_and_zip ... ok
+test crypto::tests::rejects_reflected_share ... ok
+test crypto::tests::words_and_codes ... ok
+test crypto::tests::rejects_invalid_and_identity_points ... ok
+test crypto::tests::tampered_ekm_fails ... ok
+test crypto::tests::matching_codes ... ok
+test crypto::tests::wrong_code_fails ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running unittests src/main.rs (target/debug/build/warpdrop/14b29e10b17cc9d3/out/warpdrop-14b29e10b17cc9d3)
+
+running 2 tests
+test tui::tests::pairing_display_only_identifies_the_sender_code ... ok
+test cli::tests::arguments ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/loopback.rs (target/debug/build/warpdrop/bfaa622018a103f0/out/loopback-bfaa622018a103f0)
+
+running 3 tests
+test clipboard_and_wrong_code ... ok
+test authenticated_file_consent ... ok
+test interrupted_50_mib_resumes ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+

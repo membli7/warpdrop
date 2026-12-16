@@ -1,5 +1,9 @@
 # Warpdrop local continuation
 
+## Encrypted synthetic phone test and app-level alerts
+
+Closed the previous public test tunnel and confirmed the listener stopped. Added application encryption to the optional phone gateway, with separate directional keys and one accepted return. Added session-local decoy and denial counts on the existing web listeners. The local browser-to-Rust check and updated Linux suite passed. See VERIFICATION.md for evidence. Earlier tunnel results below refer to the previous helper. No public tunnel was relaunched.
+
 ## Downloads and Android HTTPS test on 2026-12-16
 
 The previous phone run placed the return in a WSL temporary folder. The updated release uses Downloads/Warpdrop for browser uploads and the default recv destination. Explicit --out still wins. The [new Linux run](verification/linux-downloads-2026-12-16/run.log) passed, with a redirected temporary Downloads parent for automated tests. The executable resolved the actual Windows Downloads known folder in a separate WSL loopback check.

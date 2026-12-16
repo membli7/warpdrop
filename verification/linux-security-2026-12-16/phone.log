@@ -1,0 +1,7 @@
+{"phase": "security", "decoys": 1, "denied": 0}
+{"phase": "security", "decoys": 2, "denied": 0}
+{"phase": "security", "decoys": 3, "denied": 1}
+{"phase": "security", "decoys": 3, "denied": 2}
+{"phase": "security", "decoys": 3, "denied": 4}
+PASS browser encryption, wrong selection, tampering, reflection, plaintext and replay rejection
+PASS private decoy counters, credential checks, single matching delivery through pinned Warpdrop HTTPS

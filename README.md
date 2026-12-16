@@ -63,9 +63,13 @@ The browser lists files individually and can download a folder as a streamed ZIP
 
 ## Android test on this Windows computer
 
-Direct web mode still presents a self-signed LAN certificate. For the temporary Chrome test, run `node tools/phone-test.cjs --public-synthetic-test` in the project root and open the printed loopback page privately. This helper uses this machine's Ubuntu WSL, verified Linux executable, npm QR library and local cloudflared installation. It requires internet access. It binds Warpdrop to loopback and publishes a short-lived Cloudflare URL through a restricted gateway. Cloudflare can read the request and response content. Do not use personal files.
+Direct web mode still presents a self-signed LAN certificate. For the temporary Chrome test, run `node tools/phone-test.cjs --public-synthetic-test` in the project root and open the printed loopback page privately. This helper uses this machine's Ubuntu WSL, verified Linux executable, npm QR library and local cloudflared installation. It requires internet access. It binds Warpdrop to loopback and publishes a short-lived Cloudflare URL through a restricted gateway. The helper encrypts file bytes in both directions with AES-256-GCM inside HTTPS. Cloudflare can see metadata and the session authorization header and could modify the delivered web app. Do not use personal files. Keep the QR and browser link private.
 
 The gateway shares only a generated Warpdrop-test.txt and accepts the same bytes back under a fixed filename. It closes after a match or session expiry. A successful return verifies the file in Windows Downloads/Warpdrop. No root certificates, firewall rules or browser exceptions are needed for this route.
+
+When a web session is running, requests to decoy paths and rejected authorizations generate separate counters. The terminal and local test dashboard report snapshots at powers of two to limit logging. A hit can be a scanner or an ordinary mistake. If unexpected requests appear, stop the session and restart with a fresh QR. The counters cover only this app.
+
+For a local encrypted round trip without publishing a tunnel, place the Linux release at target/linux-x86_64/warpdrop and run `python3 -B tools/check-phone.py` in Ubuntu with Python cryptography and Node 22. It uses a temporary Downloads folder.
 
 ## Limits and checks
 
