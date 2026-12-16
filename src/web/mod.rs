@@ -261,11 +261,21 @@ fn qr(url: &str) -> Result<String> {
     }
     Ok(output)
 }
-pub async fn serve(src: Arc<Source>, port: u16, allow_web_output: bool) -> Result<()> {
+pub async fn serve(src: Arc<Source>, port: u16) -> Result<()> {
+    serve_with_options(src, port, false, 900).await
+}
+
+pub async fn serve_with_options(
+    src: Arc<Source>,
+    port: u16,
+    allow_web_output: bool,
+    seconds: u64,
+) -> Result<()> {
     ensure!(
         std::io::stderr().is_terminal() || allow_web_output,
         "web pairing needs a terminal or --allow-web-output for private redirected stderr"
     );
+    ensure!((1..=900).contains(&seconds), "invalid web lifetime");
     let ip = lan_ip()?;
     let listener = TcpListener::bind((ip, port))?;
     listener.set_nonblocking(true)?;
@@ -282,7 +292,7 @@ pub async fn serve(src: Arc<Source>, port: u16, allow_web_output: bool) -> Resul
     let inbox = std::env::current_dir()?.join(format!("warpdrop-inbox-{:016x}", OsRng.next_u64()));
     private_dir(&inbox, false).context("create private upload folder")?;
     let url = format!("https://{}/#{token}", listener.local_addr()?);
-    eprintln!("{}\n{url}\nVerify certificate SHA-256: {fingerprint}\nAnyone with the URL can download and upload. Inbox: {}\nExpires in 15 minutes. Ctrl+C to stop.",qr(&url)?,inbox.display());
+    eprintln!("{}\n{url}\nVerify certificate SHA-256: {fingerprint}\nAnyone with the URL can download and upload. Inbox: {}\nExpires in {seconds} seconds. Ctrl+C to stop.",qr(&url)?,inbox.display());
     let service = router(Share {
         source: src,
         token,
@@ -291,7 +301,7 @@ pub async fn serve(src: Arc<Source>, port: u16, allow_web_output: bool) -> Resul
         quota: Arc::new(Semaphore::new(512)),
     });
     let server = axum_server::from_tcp_rustls(listener, tls).serve(service.into_make_service());
-    tokio::select! {r=server=>r?,_=tokio::time::sleep(std::time::Duration::from_secs(900))=>{},_=tokio::signal::ctrl_c()=>{}}
+    tokio::select! {r=server=>r?,_=tokio::time::sleep(std::time::Duration::from_secs(seconds))=>{},_=tokio::signal::ctrl_c()=>{}}
     Ok(())
 }
 
@@ -349,6 +359,23 @@ mod tests {
                 .body(Body::from("safe"))?;
             assert_eq!(app.clone().oneshot(req).await?.status(), status);
         }
+        // Use a fresh budget so this specifically exercises the body limit.
+        let app = router(Share {
+            source: Arc::new(Source::build(tmp.path().join("sample"), 32).await?),
+            inbox: tmp.path().to_owned(),
+            token: "secret".into(),
+            slots: Arc::new(Semaphore::new(1)),
+            quota: Arc::new(Semaphore::new(512)),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("/upload?name=too-big")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::from(vec![0; (32 << 20) + 1]))?;
+        assert_eq!(
+            app.clone().oneshot(req).await?.status(),
+            Status::PAYLOAD_TOO_LARGE
+        );
         std::fs::write(tmp.path().join("sample/hello.txt"), "other")?;
         for route in ["/file/1", "/archive"] {
             let req = Request::builder()

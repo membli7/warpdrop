@@ -34,6 +34,9 @@ pub enum Command {
         /// Allow the secret HTTPS link and QR on redirected stderr
         #[arg(long, requires = "web")]
         allow_web_output: bool,
+        /// Shorten the HTTPS session lifetime (1 to 900 seconds)
+        #[arg(long, requires = "web", value_parser = clap::value_parser!(u64).range(1..=900))]
+        web_seconds: Option<u64>,
     },
     /// Receive a file or directory
     Recv {

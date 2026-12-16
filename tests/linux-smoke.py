@@ -146,6 +146,14 @@ def https():
         print("PASS HTTPS fingerprint, token rejection, file, ZIP, upload, private inbox and stop")
 
 
+    with process("send", "sample", "--web", "--allow-web-output", "--web-seconds", "2",
+                 stderr=sp.PIPE) as short:
+        until(short.stderr.fileno(), b"Ctrl+C to stop.")
+        start = time.monotonic()
+        assert short.wait(timeout=6) == 0 and time.monotonic() - start >= 1.8
+        print("PASS HTTPS automatic expiry (2 seconds)")
+
+
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
     payload = os.urandom(3145984)
@@ -171,6 +179,11 @@ with tempfile.TemporaryDirectory() as tmp:
         result = run("clip", "recv", *peer)
         assert result.stdout == "héllo".encode() and result.returncode == sender.wait(timeout=10) == 0
         print("PASS UTF-8 text")
+    if os.getenv("WARPDROP_TEST_MDNS") == "1":
+        with offer("clip", "send", "discovery") as (sender, peer):
+            result = run("clip", "recv", peer[0])
+            assert result.stdout == b"discovery" and result.returncode == sender.wait(timeout=10) == 0
+            print("PASS same-host mDNS discovery and transfer")
     https()
     resume()
     for key, label in [(b"Y", "yes"), (b"N", "no"), (b"\r", "enter"),
