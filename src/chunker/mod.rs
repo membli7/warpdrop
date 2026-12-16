@@ -320,9 +320,30 @@ fn valid(data: &[u8], c: &Chunk) -> bool {
     data.len() == c.len && blake3::hash(data).as_bytes() == &c.hash
 }
 
-// The checkpoint is a 32-byte manifest digest followed by an LSB-first bitmap.
-// A checkpoint never authorizes writes to existing final files.
+pub(crate) fn private_dir(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(recursive).create(path)
+}
+
+pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.write(true).create_new(true).open(path)
+}
+
+// Checkpoints store a 32-byte manifest digest and LSB-first bitmap.
 pub struct Receiver {
+    #[cfg(unix)]
+    _lock: File,
     root: PathBuf,
     state: PathBuf,
     staging: PathBuf,
@@ -345,8 +366,15 @@ impl Receiver {
     pub async fn open(out: PathBuf, manifest: Arc<Manifest>) -> Result<Self> {
         spawn_blocking(move || {
             manifest.validate()?;
-            fs::create_dir_all(&out)?;
+            private_dir(&out, true)?;
             let root = out.canonicalize()?;
+            #[cfg(unix)]
+            let lock = {
+                let dir = File::open(&root)?;
+                dir.try_lock()
+                    .context("cannot lock output directory for receipt")?;
+                dir
+            };
             let state = root.join(format!(".warpdrop-{}.state", manifest.transfer_id));
             let staging = root.join(format!(".warpdrop-{}.part", manifest.transfer_id));
             let digest = *blake3::hash(&serde_json::to_vec(&*manifest)?).as_bytes();
@@ -354,6 +382,7 @@ impl Receiver {
             let resume = state.try_exists()?;
             if resume {
                 let meta = state.symlink_metadata()?;
+                ensure!(meta.is_file(), "invalid state file");
                 regular(&meta)?;
                 ensure!(meta.len() == 32 + bits.len() as u64, "invalid state size");
                 let data = fs::read(&state)?;
@@ -369,15 +398,20 @@ impl Receiver {
                         "destination already exists"
                     );
                 }
-                fs::create_dir(&staging)?;
+                private_dir(&staging, false)?;
                 save(&state, &digest, &bits)?;
             }
             regular(&staging.symlink_metadata()?)?;
             ensure!(staging.is_dir(), "invalid staging path");
+            #[cfg(unix)]
+            if resume {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+            }
             for (i, e) in manifest.files.iter().enumerate() {
                 let dst = checked(&root, &e.rel_path)?;
                 if e.directory {
-                    fs::create_dir_all(dst)?;
+                    private_dir(&dst, true)?;
                     continue;
                 }
                 if dst.try_exists()? {
@@ -393,7 +427,7 @@ impl Receiver {
                     regular(&part.symlink_metadata()?)?;
                     ensure!(part.is_file(), "invalid partial file");
                 } else {
-                    File::create_new(part)?.set_len(e.size)?;
+                    private_file(&part)?.set_len(e.size)?;
                 }
             }
             for (i, c) in manifest.chunks.iter().enumerate() {
@@ -405,6 +439,8 @@ impl Receiver {
                 }
             }
             let receiver = Self {
+                #[cfg(unix)]
+                _lock: lock,
                 root,
                 state,
                 staging,
@@ -536,7 +572,7 @@ fn matches_file(path: &Path, entry: &Entry) -> Result<bool> {
 
 fn save(path: &Path, digest: &Digest, bits: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{:032x}", rand::random::<u128>()));
-    let mut f = File::create_new(&tmp)?;
+    let mut f = private_file(&tmp)?;
     f.write_all(digest)?;
     f.write_all(bits)?;
     f.sync_all()?;

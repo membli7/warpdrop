@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false }
 anyhow = "1"
 curve25519-dalek = "5.1.0"
 hkdf = "0.12"

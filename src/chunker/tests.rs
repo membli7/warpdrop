@@ -114,3 +114,21 @@ fn reject_symlink_parent() {
     std::os::unix::fs::symlink(root.parent().unwrap(), root.join("link")).unwrap();
     assert!(checked(&root, "link/out").is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_staging_and_exclusive_receipt() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("item");
+    fs::write(&src, b"test")?;
+    let m = Source::build(src, 2).await?.manifest;
+    let out = tmp.path().join("out");
+    let r = Receiver::open(out.clone(), m.clone()).await?;
+    for path in [&out, &r.staging, &r.state, &r.staging.join("0")] {
+        assert_eq!(mode(&path.metadata()?) & 0o077, 0);
+    }
+    assert!(Receiver::open(out.clone(), m.clone()).await.is_err());
+    drop(r);
+    Receiver::open(out, m).await?;
+    Ok(())
+}

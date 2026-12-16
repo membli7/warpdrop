@@ -17,26 +17,34 @@ class Element {
 async function render(files,ok=true,uploadStatus=201){
   const nodes=Object.fromEntries(Array.from(html.matchAll(/id="(\w+)"/g),m=>[m[1],new Element()]));
   const requests=[];
-  const document={getElementById:id=>nodes[id],createElement:()=>new Element()};
+  const forms=[];
+  const document={body:{append(form){forms.push(form);form.submit=()=>{};form.remove=()=>{}}},getElementById:id=>nodes[id],createElement:()=>new Element()};
   const fetch=async(url,options)=>{
+    assert.equal(options.headers.Authorization,"Bearer fixture");
     requests.push({url,method:options?.method??'GET'});
     if(options?.method==='POST')return {ok:uploadStatus===201,status:uploadStatus};
     return {ok,json:async()=>files};
   };
-  runInNewContext(code,{document,fetch,location:{search:'?t=fixture'}},{timeout:1000});
+  runInNewContext(code,{document,fetch,location:{hash:'#fixture'},history:{replaceState(a,b,url){assert.equal(url,'/')}}},{timeout:1000});
   await new Promise(resolve=>setImmediate(resolve));
-  return {nodes,requests};
+  return {nodes,requests,forms};
 }
 
 test('Untrusted names are plain text and folder indexes are preserved',async()=>{
   const name='photos/<img onerror=alert(1)>.jpg';
-  const {nodes}=await render([{dir:true},{name,size:42}]);
+  const {nodes,forms}=await render([{dir:true},{name,size:42}]);
   assert.equal(nodes.count.textContent,'1 file');
-  assert.equal(nodes.zip.href,'/archive?t=fixture');
+  nodes.zip.onclick();
   const row=nodes.list.children[0];
   assert.equal(row.children[0].textContent,name);
   assert.equal(row.children[1]['aria-label'],'Download '+name);
-  assert.equal(row.children[1].href,'/file/1?t=fixture');
+  row.children[1].onclick();
+  assert.deepEqual(forms.map(f=>f.action),['/archive','/file/1']);
+  for(const form of forms){
+    assert.equal(form.method,'POST');
+    assert.equal(form.children[0].name,'token');
+    assert.equal(form.children[0].value,'fixture');
+  }
 });
 test('Single item hides archive and invalid sessions fail closed',async()=>{
   assert.equal((await render([{name:'notes.txt',size:0}])).nodes.zip.hidden,true);
@@ -47,7 +55,7 @@ test('Single item hides archive and invalid sessions fail closed',async()=>{
 test('Uploads encode names and reject files above the size limit',async()=>{
   const {nodes,requests}=await render([]);
   await nodes.picker.onchange({target:{files:[{name:'one & two.txt',size:40}]}});
-  assert.equal(requests[1].url,'/upload?t=fixture&name=one%20%26%20two.txt');
+  assert.equal(requests[1].url,'/upload?name=one%20%26%20two.txt');
   assert.equal(requests[1].method,'POST');
   await nodes.picker.onchange({target:{files:[{name:'large',size:33554433}]}});
   assert.equal(requests.length,2);

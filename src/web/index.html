@@ -10,32 +10,40 @@ header{font-weight:750;font-size:22px;letter-spacing:-1px}small,p{color:var(--mu
 h1{font-size:clamp(32px,6vw,52px);letter-spacing:-.05em;line-height:1.1;margin:52px 0 14px}
 section{border-radius:20px;border:1px solid var(--line);background:var(--panel);overflow:hidden;margin-top:22px}
 .row,.bar{padding:18px}.row{border-top:1px solid var(--line)}span{overflow-wrap:anywhere}
-a,label{cursor:pointer;color:inherit;text-decoration:underline;text-underline-offset:4px;flex-shrink:0}
-.bar a{border-radius:30px;background:var(--mint);color:#10342b;font-weight:650;text-decoration:none;padding:10px 16px}
+button{background:none;border:0;font:inherit;padding:0}button,label{cursor:pointer;color:inherit;text-decoration:underline;text-underline-offset:4px;flex-shrink:0}
+.bar button{border-radius:30px;background:var(--mint);color:#10342b;font-weight:650;text-decoration:none;padding:10px 16px}
 #drop{display:block;border:2px dashed var(--line);border-radius:20px;text-align:center;padding:28px 10px;margin-top:24px}
 #drop.over{border-color:#38aa88}input{width:100%;margin-top:12px}footer{margin-top:30px}strong{font-weight:650}
 </style>
 <header>warpdrop <small>Local HTTPS session</small></header>
 <main><h1>Shared with you</h1><p>Keep the sender connected until your downloads finish.</p>
-<section><div class="bar"><strong id="count">Loading files...</strong><a id="zip" hidden>Get ZIP</a></div><div id="list"></div></section>
+<section><div class="bar"><strong id="count">Loading files...</strong><button id="zip" hidden>Get ZIP</button></div><div id="list"></div></section>
 <label id="drop">Drop files here or choose from this device<input id="picker" type="file" disabled multiple></label>
 <p>Uploads go to the sender's inbox. Up to 32 MiB per file.</p>
 <p id="status" role="status" aria-live="polite"></p></main>
 <footer><small>Keep this link private. Anyone with it can access the session.</small></footer>
 <script>
-const $=id=>document.getElementById(id),query=location.search;
-const url=path=>path+query;
+const $=id=>document.getElementById(id),token=location.hash.slice(1);
+history.replaceState(null,'','/');
+const headers={Authorization:'Bearer '+token};
+function download(path){
+ const form=document.createElement('form'),field=document.createElement('input');
+ form.action=path;form.method='POST';
+ field.type='hidden';field.name='token';field.value=token;
+ form.append(field);document.body.append(form);
+ try{form.submit()}finally{form.remove()}
+}
 let acceptingUploads=false;
 async function load(){
- const res=await fetch(url('/files'));if(!res.ok)throw Error();
+ const res=await fetch('/files',{headers});if(!res.ok)throw Error();
  const files=await res.json(),n=files.filter(f=>!f.dir).length;
  $('count').textContent=n+' file'+(n===1?'':'s');
- $('zip').href=url('/archive');$('zip').hidden=!files.some(f=>f.dir);
+ $('zip').onclick=()=>download('/archive');$('zip').hidden=!files.some(f=>f.dir);
  files.forEach((f,i)=>{
  if(f.dir)return;
- const row=document.createElement('div'),name=document.createElement('span'),size=document.createElement('small'),link=document.createElement('a');
+ const row=document.createElement('div'),name=document.createElement('span'),size=document.createElement('small'),link=document.createElement('button');
  row.className='row';name.textContent=f.name;size.textContent=f.size.toLocaleString()+' bytes';
- name.append(document.createElement('br'),size);link.href=url('/file/'+i);link.textContent='Download';link.setAttribute('aria-label','Download '+f.name);row.append(name,link);$('list').append(row);
+ name.append(document.createElement('br'),size);link.onclick=()=>download('/file/'+i);link.textContent='Download';link.setAttribute('aria-label','Download '+f.name);row.append(name,link);$('list').append(row);
  });
  acceptingUploads=true;
  $('picker').disabled=false;
@@ -49,7 +57,7 @@ async function upload(files){
   status.textContent='Sending '+(index+1)+' of '+queue.length+': '+file.name;
   try{
    if(file.size>33554432)throw Error('Choose a file of 32 MiB or less.');
-   const res=await fetch(url('/upload')+'&name='+encodeURIComponent(file.name),{method:'POST',body:file});
+   const res=await fetch('/upload?name='+encodeURIComponent(file.name),{headers,method:'POST',body:file});
    if(res.status===401){
     acceptingUploads=false;
     $('picker').disabled=true;

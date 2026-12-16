@@ -1814,6 +1814,7 @@ dependencies = [
  "clap",
  "crossterm",
  "curve25519-dalek",
+ "futures-util",
  "hkdf",
  "hmac",
  "mdns-sd",

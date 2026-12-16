@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 const page=readFileSync(new URL('../src/web/index.html',import.meta.url));
 const server=createServer((req,res)=>{
  const url=new URL(req.url,'http://localhost');
- if(url.searchParams.get('t')!=='fixture'){res.writeHead(401).end('Unauthorized');return;}
+ if(url.pathname!=='/' && req.headers.authorization!=='Bearer fixture'){res.writeHead(401).end('Unauthorized');return;}
  if(url.pathname==='/'){res.setHeader('Content-Type','text/html');res.end(page);return;}
  if(url.pathname==='/files'){
  res.setHeader('Content-Type','application/json');
@@ -13,5 +13,5 @@ const server=createServer((req,res)=>{
  if(url.pathname==='/upload' && req.method==='POST'){req.resume();res.writeHead(201).end();return;}
  res.writeHead(404).end();
 });
-server.listen(0,'127.0.0.1',()=>console.log('http://127.0.0.1:'+server.address().port+'/?t=fixture'));
+server.listen(0,'127.0.0.1',()=>console.log('http://127.0.0.1:'+server.address().port+'/#fixture'));
 setTimeout(()=>server.close(),300000).unref();

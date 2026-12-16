@@ -120,7 +120,7 @@ pub fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
         // A concurrent caller may install the process default first.
         #[expect(
             deprecated,
-            reason = "rustls 0.23.49 deprecates ring for lacking post-quantum groups; retain the existing TLS provider until a separately tested migration"
+            reason = "rustls deprecated ring::default_provider in 0.23.48 for lacking post-quantum algorithms; retain the existing TLS provider until a separately tested migration"
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }

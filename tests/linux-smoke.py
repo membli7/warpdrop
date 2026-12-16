@@ -1,0 +1,179 @@
+"""Linux integration checks for a local release binary, using only synthetic data."""
+import hashlib
+import http.client
+import io
+import os
+import pty
+import re
+import select
+import signal
+import ssl
+import subprocess as sp
+import tempfile
+import time
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+
+exe = str(Path("target/release/warpdrop").resolve())
+
+
+@contextmanager
+def process(*args, **kwargs):
+    p = sp.Popen([exe, *args], **kwargs)
+    try:
+        yield p
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+
+def until(fd, marker, seconds=15):
+    deadline = time.monotonic() + seconds
+    data = b""
+    while marker not in data:
+        assert select.select([fd], [], [], max(0, deadline-time.monotonic()))[0], "prompt timeout"
+        chunk = os.read(fd, 8192)
+        assert chunk, "unexpected exit before prompt"
+        data += chunk
+    return data
+
+
+@contextmanager
+def offer(*args):
+    with process("--quiet", *args, stderr=sp.PIPE) as sender:
+        line = until(sender.stderr.fileno(), b"warpdrop |").decode()
+        code, port = re.search(r"code (\S+) \| [\d.]+:(\d+)", line).groups()
+        yield sender, [code, "--addr", "127.0.0.1:" + port]
+
+
+def run(*args):
+    return sp.run([exe, *args], stdin=sp.DEVNULL, capture_output=True, timeout=30)
+
+
+def consent(key, label):
+    with offer("send", "sample") as (sender, peer):
+        master, slave = pty.openpty()
+        try:
+            with process("recv", *peer, "--out", label, stdin=slave, stderr=slave) as recv:
+                prompt = until(master, b"Expires in 90 seconds.")
+                assert b"Incoming folder: sample" in prompt and peer[0].encode() not in prompt
+                assert not Path(label).exists()
+                start = time.monotonic()
+                if key:
+                    time.sleep(.12)
+                    os.write(master, key)
+                accepted = key == b"Y"
+                assert (recv.wait(timeout=105) == 0) == accepted
+                if not key:
+                    assert time.monotonic() - start >= 89
+                assert (sender.wait(timeout=10) == 0) == accepted
+                if accepted:
+                    assert Path(label, "sample/data").read_bytes() == payload
+                else:
+                    assert not Path(label).exists()
+        finally:
+            os.close(master)
+            os.close(slave)
+    print("PASS terminal", label)
+
+
+def resume():
+    big = Path("large")
+    with big.open("wb") as f:
+        for _ in range(16):
+            f.write(payload)
+    out = Path("resumed")
+    args = ["send", "large", "--chunk-size", "65536", "--streams", "1"]
+    with offer(*args) as (_, peer):
+        with process("recv", *peer, "--accept", "--out", str(out), stderr=sp.PIPE) as recv:
+            end = time.monotonic() + 15
+            while time.monotonic() < end:
+                states = list(out.glob("*.state"))
+                if states and any(states[0].read_bytes()[32:]):
+                    break
+                time.sleep(.005)
+            else:
+                raise AssertionError("no saved chunks")
+            recv.send_signal(signal.SIGINT)
+            assert recv.wait(timeout=12) != 0 and b"cancelled" in recv.stderr.read()
+            assert not (out / "large").exists()
+    with offer(*args) as (sender, peer):
+        result = run("recv", *peer, "--accept", "--out", str(out))
+        assert result.returncode == sender.wait(timeout=10) == 0
+        count = max(map(int, re.findall(rb"(\d+) resumed", result.stderr)))
+        assert count > 0 and list(out.iterdir()) == [out / "large"]
+        assert (out / "large").read_bytes() == big.read_bytes()
+        print("PASS SIGINT and restart", count, "chunks resumed,", big.stat().st_size, "bytes")
+
+
+def https():
+    result = run("send", "sample", "--web")
+    assert result.returncode and b"--allow-web-output" in result.stderr
+    assert b"https://" not in result.stderr and not list(Path().glob("warpdrop-inbox-*"))
+    with process("send", "sample", "--web", "--allow-web-output", stderr=sp.PIPE) as server:
+        info = until(server.stderr.fileno(), b"Ctrl+C to stop.").decode()
+        host, port, token = re.search(r"https://([\d.]+):(\d+)/#([a-f0-9]+)", info).groups()
+        fingerprint = re.search(r"SHA-256: ([a-f0-9]+)", info)[1]
+        auth = {"Authorization": "Bearer " + token}
+
+        def request(method, path, body=None, headers=None):
+            conn = http.client.HTTPSConnection(host, int(port), timeout=15,
+                                               context=ssl._create_unverified_context())
+            conn.connect()
+            try:
+                assert hashlib.sha256(conn.sock.getpeercert(True)).hexdigest() == fingerprint
+                conn.request(method, path, body, headers or {})
+                res = conn.getresponse()
+                return res.status, res.read()
+            finally:
+                conn.close()
+
+        assert request("GET", "/files")[0] == 401
+        assert request("GET", "/files", headers=auth)[0] == 200
+        assert request("POST", "/file/1", "token=wrong")[0] == 401
+        assert request("POST", "/file/1", "token="+token) == (200, payload)
+        status, archive = request("POST", "/archive", "token="+token)
+        assert status == 200 and zipfile.ZipFile(io.BytesIO(archive)).read("sample/data") == payload
+        assert request("POST", "/upload?name=item", payload, auth)[0] == 201
+        inbox, = Path().glob("warpdrop-inbox-*")
+        assert inbox.stat().st_mode & 0o077 == 0
+        item, = inbox.iterdir()
+        assert item.read_bytes() == payload and item.suffix == ".upload"
+        server.send_signal(signal.SIGINT)
+        assert server.wait(timeout=10) == 0
+        print("PASS HTTPS fingerprint, token rejection, file, ZIP, upload, private inbox and stop")
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    os.chdir(tmp)
+    payload = os.urandom(3145984)
+    Path("sample").mkdir()
+    Path("sample/data").write_bytes(payload)
+    assert run("inspect", "sample").returncode == 0
+    with offer("send", "sample") as (sender, peer):
+        result = run("recv", *peer, "--out", "out")
+        assert result.returncode and b"--accept" in result.stderr and not Path("out").exists()
+        result = run("recv", *peer, "--accept", "--out", "out")
+        assert result.returncode == sender.wait(timeout=10) == 0
+        assert peer[0].encode() not in result.stderr
+        assert Path("out/sample/data").read_bytes() == payload
+        print("PASS unattended consent, receiver privacy and", len(payload), "bytes")
+    for dest, opts, reason in [("out", [], b"destination already exists"),
+                               ("quota", ["--max-bytes", "1"], b"exceeds --max-bytes")]:
+        with offer("send", "sample") as (_, peer):
+            result = run("recv", *peer, "--accept", "--out", dest, *opts)
+            assert result.returncode and reason in result.stderr
+    assert not Path("quota").exists() and Path("out/sample/data").read_bytes() == payload
+    print("PASS collision and byte limit")
+    with offer("clip", "send", "héllo") as (sender, peer):
+        result = run("clip", "recv", *peer)
+        assert result.stdout == "héllo".encode() and result.returncode == sender.wait(timeout=10) == 0
+        print("PASS UTF-8 text")
+    https()
+    resume()
+    for key, label in [(b"Y", "yes"), (b"N", "no"), (b"\r", "enter"),
+                       (b"\x1b", "escape"), (None, "timeout")]:
+        consent(key, label)
+

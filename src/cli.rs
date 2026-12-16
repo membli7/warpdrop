@@ -31,12 +31,18 @@ pub enum Command {
         /// Serve an HTTPS link for 15 minutes instead of using QUIC
         #[arg(long)]
         web: bool,
+        /// Allow the secret HTTPS link and QR on redirected stderr
+        #[arg(long, requires = "web")]
+        allow_web_output: bool,
     },
     /// Receive a file or directory
     Recv {
         /// Explicitly accept an authenticated file offer without prompting
         #[arg(long)]
         accept: bool,
+        /// Reject larger file offers before creating output
+        #[arg(long)]
+        max_bytes: Option<u64>,
         #[command(flatten)]
         peer: Peer,
         #[arg(long, default_value = ".")]

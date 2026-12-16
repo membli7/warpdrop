@@ -37,11 +37,12 @@ async fn main() -> Result<()> {
             chunk_size,
             no_compress,
             web: browser,
+            allow_web_output,
         } => {
             eprintln!("Hashing files...");
             let src = Arc::new(Source::build(path, chunk_size).await?);
             if browser {
-                return web::serve(src, port).await;
+                return web::serve(src, port, allow_web_output).await;
             }
             offer(Offer::Files(src), port, streams, !no_compress, quiet).await
         }
@@ -50,7 +51,8 @@ async fn main() -> Result<()> {
             out,
             streams,
             accept,
-        } => get(peer, Some(out), streams, quiet, accept).await,
+            max_bytes,
+        } => get(peer, Some(out), streams, quiet, accept, max_bytes).await,
         Command::Clip {
             action: Clip::Send { text, port },
         } => {
@@ -69,7 +71,7 @@ async fn main() -> Result<()> {
         }
         Command::Clip {
             action: Clip::Recv { peer },
-        } => get(peer, None, 1, quiet, false).await,
+        } => get(peer, None, 1, quiet, false, None).await,
     }
 }
 async fn offer(data: Offer, port: u16, streams: usize, compress: bool, quiet: bool) -> Result<()> {
@@ -104,6 +106,7 @@ async fn get(
     streams: usize,
     quiet: bool,
     accept: bool,
+    max_bytes: Option<u64>,
 ) -> Result<()> {
     validate_code(&peer.code)?;
     let p = transport::report();
@@ -117,6 +120,12 @@ async fn get(
             None => transport::discover().await?,
         };
         transport::receive(addr, &peer.code, out, streams, p, |offer| {
+            if let Some(limit) = max_bytes {
+                ensure!(
+                    offer.total_bytes <= limit,
+                    "offer exceeds --max-bytes {limit}"
+                );
+            }
             if accept {
                 return Ok(true);
             }
