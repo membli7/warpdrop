@@ -339,6 +339,10 @@ impl FailsafeController {
                 Err(e) => errors.push(format!("{}: {e}", p.display())),
             }
         }
+        // Seal the container after all tracked entries have been moved.
+        let mut perms = dest.metadata()?.permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dest, perms)?;
         ensure!(errors.is_empty(), "quarantine incomplete: {errors:?}");
         Ok(())
     }

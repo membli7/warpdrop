@@ -82,20 +82,10 @@ async fn tarpit_cap_does_not_starve_quic() -> Result<()> {
     Ok(())
 }
 
-async fn frame(tx: &mut quinn::SendStream, kind: u8, data: &[u8]) -> Result<()> {
-    tx.write_all(&[kind]).await?;
-    tx.write_all(&(data.len() as u32).to_be_bytes()).await?;
-    tx.write_all(data).await?;
-    Ok(())
-}
-async fn read(rx: &mut quinn::RecvStream, kind: u8) -> Result<Vec<u8>> {
-    let mut header = [0; 5];
-    rx.read_exact(&mut header).await?;
-    ensure!(header[0] == kind);
-    let mut bytes = vec![0; u32::from_be_bytes(header[1..].try_into()?) as usize];
-    rx.read_exact(&mut bytes).await?;
-    Ok(bytes)
-}
+#[path = "common/wire.rs"]
+mod wire;
+use wire::{frame, read};
+
 fn find(dir: &Path, needle: &str) -> Result<PathBuf> {
     fs::read_dir(dir)?
         .flatten()
@@ -209,141 +199,29 @@ async fn hash_mismatch_flood() -> Result<()> {
     timeout(Duration::from_secs(12), receiver_case("HASH_MISMATCH")).await?
 }
 
-#[derive(Debug)]
-struct Pinned(String);
-impl rustls::client::danger::ServerCertVerifier for Pinned {
-    fn verify_server_cert(
-        &self,
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        use sha2::Digest;
-        if format!("{:x}", sha2::Sha256::digest(cert.as_ref())) != self.0 {
-            return Err(rustls::Error::General("wrong certificate".into()));
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.3 required".into()))
-    }
-    fn verify_tls13_signature(
-        &self,
-        msg: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        sig: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            msg,
-            cert,
-            sig,
-            &rustls::crypto::CryptoProvider::get_default()
-                .unwrap()
-                .signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![rustls::SignatureScheme::ECDSA_NISTP256_SHA256]
-    }
-}
+#[path = "common/web.rs"]
+mod web;
 
 #[test]
 fn https_honeypot_and_shared_tcp_blocklist() -> Result<()> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream as Client;
-    struct Server(std::process::Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let tmp = tempfile::tempdir()?;
-    let log = tmp.path().join("log");
-    let sample = tmp.path().join("sample");
-    fs::write(&sample, "private")?;
-    let trap = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?;
-    let mut server = Server(
-        std::process::Command::new(env!("CARGO_BIN_EXE_warpdrop"))
-            .arg("send")
-            .arg(sample)
-            .args([
-                "--web",
-                "--web-loopback",
-                "--allow-web-output",
-                "--web-seconds",
-                "45",
-                "--decoy-ports",
-                &trap.port().to_string(),
-                "--audit-log",
-            ])
-            .arg(&log)
-            .env("WARPDROP_DOWNLOADS", tmp.path())
-            .stderr(Stdio::piped())
-            .spawn()?,
-    );
-    let mut lines = BufReader::new(server.0.stderr.take().unwrap()).lines();
-    let url = lines
-        .by_ref()
-        .find_map(|l| l.ok()?.strip_prefix("https://").map(str::to_owned))
-        .context("no link")?;
-    let (addr, token) = url.split_once("/#").context("link format")?;
-    let digest = lines.next().context("no fingerprint")??;
-    let pin = digest
-        .strip_prefix("Verify certificate SHA-256: ")
-        .context("missing fingerprint")?;
-    let config = Arc::new(
-        rustls::ClientConfig::builder_with_provider(warpdrop::transport::tls_provider()?)
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned(pin.into())))
-            .with_no_client_auth(),
-    );
-    let get = |path: &str| -> Result<String> {
-        let socket = Client::connect(addr)?;
-        socket.set_read_timeout(Some(Duration::from_secs(4)))?;
-        let conn = rustls::ClientConnection::new(config.clone(), Ipv4Addr::LOCALHOST.into())?;
-        let mut tls = rustls::StreamOwned::new(conn, socket);
-        write!(tls,"GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n")?;
-        let mut bytes = Vec::new();
-        // The trap emits one HTTP chunk per byte. Read only the marker here.
-        let mut body = String::new();
-        let mut reader = BufReader::new(tls);
-        loop {
-            let n = reader.read_until(b'\n', &mut bytes)?;
-            if n == 0 || bytes.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        let headers = String::from_utf8(bytes)?;
-        if path == "/.env" {
-            for _ in 0.."CANARY_KEY_ID=".len() {
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                ensure!(line.trim() == "1", "expected a single tarpit byte");
-                let mut chunk = [0; 3];
-                reader.read_exact(&mut chunk)?;
-                body.push(chunk[0] as char);
-            }
-            assert_eq!(body, "CANARY_KEY_ID=");
-        }
-        Ok(headers)
-    };
-    assert!(get("/.env")?.starts_with("HTTP/1.1 200"));
-    assert!(get("/files")?.starts_with("HTTP/1.1 403"));
+    use std::{io::Read, net::TcpStream as Client};
+    let (server, trap) = web::Web::start()?;
+    let token = server.token.as_str();
+    let marker = "CANARY_KEY_ID=";
+    let (headers, body) = server.get("/.env", Some(token), marker.len())?;
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert_eq!(body, marker);
+    assert!(server
+        .get("/files", Some(token), 0)?
+        .0
+        .starts_with("HTTP/1.1 403"));
+    let log = &server.log;
     let mut socket = Client::connect(trap)?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut first = [0; 1];
     socket.read_exact(&mut first)?;
     assert_eq!(first, *b"H");
-    verify_audit(&log)?;
+    verify_audit(log)?;
     let events = fs::read_to_string(log)?;
     assert_eq!(events.matches("PROBE").count(), 2);
     assert_eq!(events.matches("BLOCK").count(), 1);
