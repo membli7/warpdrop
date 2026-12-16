@@ -244,7 +244,7 @@ async fn symlink_swap_cannot_redirect_publication() -> Result<()> {
     let dst = checked(&r.root, "folder/item")?;
     let part = r.staging.join("1");
     let file = verified_file(&part, &r.manifest.files[1])?;
-    fs::remove_dir(out.join("folder"))?;
+    assert!(!out.join("folder").exists());
     std::os::unix::fs::symlink(&outside, out.join("folder"))?;
     assert!(guarded::publish(&file, &part, &dst).is_err());
     assert!(r.finish().await.is_err());

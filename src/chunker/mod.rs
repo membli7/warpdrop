@@ -516,9 +516,9 @@ impl Receiver {
                     if resume && dst.try_exists()? {
                         ensure!(dst.is_dir(), "invalid resume directory");
                         existing.insert(i);
-                    } else {
-                        guarded::mkdir(&dst)?;
                     }
+                    // Keep incomplete transfers in staging. Creating directories
+                    // at publication preserves their modes across interrupted writes.
                     continue;
                 }
                 let part = staging.join(i.to_string());
@@ -664,6 +664,14 @@ impl Receiver {
             );
             for (i, e) in self.manifest.files.iter().enumerate() {
                 if e.directory {
+                    let dst = checked(&self.root, &e.rel_path)
+                        .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
+                    security.live()?;
+                    if !self.existing.contains(&i) {
+                        guarded::mkdir(&dst)?;
+                    } else {
+                        ensure!(dst.is_dir(), "resume directory changed");
+                    }
                     continue;
                 }
                 let part = self.staging.join(i.to_string());
