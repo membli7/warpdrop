@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 use tokio::task::spawn_blocking;
+mod guarded;
 
 pub const MAX_CHUNK: usize = 16 << 20;
 type Digest = [u8; 32];
@@ -201,7 +202,7 @@ impl Manifest {
                         && c.len as u64 == (file.size - offset).min(self.chunk_size as u64),
                     "invalid chunk layout"
                 );
-                offset += c.len as u64;
+                offset = offset.checked_add(c.len as u64).context("chunk offset overflow")?;
             }
         }
         ensure!(
@@ -248,7 +249,8 @@ impl Source {
             let mut buffer = vec![0; chunk_size];
             for rel_path in paths {
                 let path = checked(&root, &rel_path)?;
-                let meta = path.metadata()?;
+                let meta = path.symlink_metadata()?;
+                regular(&meta)?;
                 let mut entry = Entry {
                     rel_path,
                     mode: mode(&meta),
@@ -257,7 +259,8 @@ impl Source {
                     size: 0,
                 };
                 if !entry.directory {
-                    let mut file = File::open(path)?;
+                    let mut file = guarded::open(&path, false, false)?;
+                    let meta = file.metadata()?;
                     let mut h = blake3::Hasher::new();
                     while entry.size < meta.len() {
                         let len = (meta.len() - entry.size).min(chunk_size as u64) as usize;
@@ -274,7 +277,7 @@ impl Source {
                             len,
                             hash: *blake3::hash(data).as_bytes(),
                         });
-                        entry.size += len as u64;
+                        entry.size = entry.size.checked_add(len as u64).context("file size overflow")?;
                     }
                     entry.hash = *h.finalize().as_bytes();
                     m.total_bytes = m
@@ -299,7 +302,7 @@ impl Source {
         let root = self.root.clone();
         spawn_blocking(move || {
             let c = m.chunks.get(index).context("bad index")?;
-            let path = checked(&root, &m.files[c.file].rel_path)?;
+            let path = checked(&root, &m.files.get(c.file).context("bad file index")?.rel_path)?;
             let raw = read_at(&path, c)?;
             ensure!(valid(&raw, c), "source changed");
             if compress {
@@ -315,7 +318,10 @@ impl Source {
 }
 
 fn read_at(path: &Path, c: &Chunk) -> Result<Vec<u8>> {
-    let mut f = File::open(path)?;
+    ensure!((1..=MAX_CHUNK).contains(&c.len), "invalid chunk length");
+    let end = c.offset.checked_add(c.len as u64).context("chunk offset overflow")?;
+    let mut f = guarded::open(path, false, false)?;
+    ensure!(end <= f.metadata()?.len(), "chunk outside file");
     f.seek(SeekFrom::Start(c.offset))?;
     let mut data = vec![0; c.len];
     f.read_exact(&mut data)?;
@@ -357,6 +363,7 @@ pub struct Receiver {
     bits: Vec<u8>,
     digest: Digest,
     dirty: usize,
+    existing: HashSet<usize>,
 }
 fn marked(bits: &[u8], i: usize) -> bool {
     bits[i / 8] & (1 << (i % 8)) != 0
@@ -388,7 +395,7 @@ impl Receiver {
             let root = out.canonicalize()?;
             #[cfg(unix)]
             let lock = {
-                let dir = File::open(&root)?;
+                let dir = guarded::directory(&root)?;
                 dir.try_lock()
                     .context("cannot lock output directory for receipt")?;
                 dir
@@ -414,20 +421,19 @@ impl Receiver {
             }
             ensure!(!conflict, "destination already exists");
             if resume {
-                let meta = state.symlink_metadata()?;
-                ensure!(meta.is_file(), "invalid state file");
-                regular(&meta)?;
-                ensure!(meta.len() == 32 + bits.len() as u64, "invalid state size");
-                let data = fs::read(&state)?;
-                ensure!(
-                    data.get(..32) == Some(digest.as_slice()) && data.len() == 32 + bits.len(),
-                    "wrong checkpoint"
-                );
-                bits.copy_from_slice(&data[32..]);
+                let mut checkpoint = guarded::open(&state, false, false)?;
+                guarded::single_link(&checkpoint).map_err(|e| security.trip(e.to_string()))?;
+                ensure!(checkpoint.metadata()?.len() == 32 + bits.len() as u64, "invalid state size");
+                let mut stored = [0; 32];
+                checkpoint.read_exact(&mut stored)?;
+                ensure!(stored == digest, "wrong checkpoint");
+                checkpoint.read_exact(&mut bits)?;
+                let used = manifest.chunks.len() % 8;
+                ensure!(used == 0 || bits.last().is_some_and(|b| b >> used == 0), "invalid bitmap padding");
                 security.track(&state);
                 security.track(&staging);
             } else {
-                private_dir(&staging, false)?;
+                guarded::mkdir(&staging)?;
                 security.track(&state);
                 security.track(&staging);
                 save(&state, &digest, &bits, &security)?;
@@ -437,37 +443,53 @@ impl Receiver {
             #[cfg(unix)]
             if resume {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))?;
+                guarded::directory(&staging)?.set_permissions(fs::Permissions::from_mode(0o700))?;
             }
+            let mut existing = HashSet::new();
             for (i, e) in manifest.files.iter().enumerate() {
                 security.live()?;
                 let dst = checked(&root, &e.rel_path).map_err(|err| {
                     security.trip(format!("unsafe destination {:?}: {err}", e.rel_path))
                 })?;
                 if e.directory {
-                    private_dir(&dst, true)?;
-                    continue;
-                }
-                if dst.try_exists()? {
-                    ensure!(
-                        resume && matches_file(&dst, e)?,
-                        "destination exists: {}",
-                        e.rel_path
-                    );
+                    if resume && dst.try_exists()? {
+                        ensure!(dst.is_dir(), "invalid resume directory");
+                        existing.insert(i);
+                    } else {
+                        guarded::mkdir(&dst)?;
+                    }
                     continue;
                 }
                 let part = staging.join(i.to_string());
+                if dst.try_exists()? {
+                    ensure!(resume, "destination exists: {}", e.rel_path);
+                    let file = verified_file(&dst, e)?;
+                    if part.symlink_metadata().is_ok() {
+                        // Crash between linking a verified file and removing its staging name.
+                        check_staging(&security, &part)?;
+                        guarded::check_link_pair(&file, &part)?;
+                        guarded::remove(&part, false)?;
+                    }
+                    guarded::single_link(&file)?;
+                    existing.insert(i);
+                    continue;
+                }
                 if resume && part.symlink_metadata().is_ok() {
-                    regular(&part.symlink_metadata()?).map_err(|e| security.trip(e.to_string()))?;
-                    ensure!(part.is_file(), "invalid partial file");
+                    check_staging(&security, &part)?;
+                    let file = guarded::open(&part, false, false)?;
+                    guarded::single_link(&file).map_err(|e| security.trip(e.to_string()))?;
+                    ensure!(file.metadata()?.len() == e.size, "invalid partial size");
                 } else {
-                    private_file(&part)?.set_len(e.size)?;
+                    guarded::open(&part, true, true)?.set_len(e.size)?;
                 }
             }
             for (i, c) in manifest.chunks.iter().enumerate() {
-                if marked(&bits, i) {
+                if existing.contains(&c.file) {
+                    // The entire published file was verified above.
+                    bits[i / 8] |= 1 << (i % 8);
+                } else if marked(&bits, i) {
                     let path = staging.join(c.file.to_string());
-                    if path.try_exists()? && !read_at(&path, c).is_ok_and(|data| valid(&data, c)) {
+                    if !read_at(&path, c).is_ok_and(|data| valid(&data, c)) {
                         bits[i / 8] &= !(1 << (i % 8));
                     }
                 }
@@ -483,6 +505,7 @@ impl Receiver {
                 bits,
                 digest,
                 dirty: 0,
+                existing,
             };
             receiver.persist()?;
             Ok(receiver)
@@ -514,13 +537,23 @@ impl Receiver {
             return Ok(true);
         }
         let path = self.staging.join(c.file.to_string());
+        let size = self.manifest.files[c.file].size;
         let security = self.security.clone();
         let ok = spawn_blocking(move || -> Result<bool> {
             if bytes.len() > c.len {
                 return Ok(false);
             }
             let data = if compressed {
-                let Ok(data) = zstd::bulk::decompress(&bytes, c.len) else {
+                // Only accept one frame. Bound both output and decoder history.
+                if zstd::zstd_safe::find_frame_compressed_size(&bytes) != Ok(bytes.len())
+                    || !matches!(zstd::zstd_safe::get_frame_content_size(&bytes),
+                        Ok(None) | Ok(Some(_)) if zstd::zstd_safe::get_frame_content_size(&bytes).ok().flatten().is_none_or(|size| size == c.len as u64))
+                {
+                    return Ok(false);
+                }
+                let mut decoder = zstd::bulk::Decompressor::new()?;
+                decoder.window_log_max(MAX_CHUNK.ilog2())?;
+                let Ok(data) = decoder.decompress(&bytes, c.len) else {
                     return Ok(false);
                 };
                 data
@@ -533,14 +566,9 @@ impl Receiver {
             let _guard = security.writing()?;
             security.check_canary()?;
             check_staging(&security, &path)?;
-            let mut f = OpenOptions::new().write(true).open(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if f.metadata()?.nlink() != 1 {
-                    return Err(security.trip("hard-linked staging file"));
-                }
-            }
+            let mut f = guarded::open(&path, true, false)?;
+            guarded::single_link(&f).map_err(|e| security.trip(e.to_string()))?;
+            ensure!(f.metadata()?.len() == size, "partial size changed");
             f.seek(SeekFrom::Start(c.offset))?;
             f.write_all(&data)?;
             f.sync_data()?;
@@ -574,51 +602,65 @@ impl Receiver {
                 let dst = checked(&self.root, &e.rel_path)
                     .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
                 security.live()?;
-                if part.symlink_metadata().is_ok() {
-                    check_staging(security, &part)?;
-                    ensure!(matches_file(&part, e)?, "whole file hash mismatch");
-                    security.check_canary()?;
-                    // Hard-link publication cannot replace an unrelated destination.
-                    if !dst.try_exists()? {
-                        fs::hard_link(&part, &dst)?;
-                    }
-                    ensure!(matches_file(&dst, e)?, "destination changed");
-                    fs::remove_file(part)?;
-                } else {
-                    ensure!(matches_file(&dst, e)?, "published file changed");
+                if self.existing.contains(&i) {
+                    guarded::single_link(&verified_file(&dst, e)?)?;
+                    continue;
                 }
+                check_staging(security, &part)?;
+                let file = verified_file(&part, e)?;
+                security.check_canary()?;
+                guarded::publish(&file, &part, &dst)?;
+                let published = verified_file(&dst, e)?;
+                guarded::check_link_pair(&published, &part)?;
+                guarded::remove(&part, false)?;
+                guarded::single_link(&published)?;
+                set_mode(&published, e.mode)?;
             }
-            for e in self.manifest.files.iter().rev() {
+            for (i,e) in self.manifest.files.iter().enumerate().rev() {
+                if !e.directory || self.existing.contains(&i) {
+                    continue;
+                }
                 security.live()?;
                 let path = checked(&self.root, &e.rel_path)
                     .map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
-                let mut perms = path.metadata()?.permissions();
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    perms.set_mode(e.mode);
-                }
+                set_mode(&guarded::directory(&path)?, e.mode)?;
                 #[cfg(not(unix))]
-                perms.set_readonly(e.mode & 0o200 == 0);
-                fs::set_permissions(path, perms)?;
+                {
+                    let mut perms = path.symlink_metadata()?.permissions();
+                    perms.set_readonly(e.mode & 0o200 == 0);
+                    fs::set_permissions(path, perms)?;
+                }
             }
             security.check_canary()?;
-            fs::remove_file(&self.state)?;
-            fs::remove_dir(&self.staging)?;
+            guarded::remove(&self.staging, true)?;
+            guarded::remove(&self.state, false)?;
             Ok(())
         })
         .await?
     }
 }
 
-fn matches_file(path: &Path, entry: &Entry) -> Result<bool> {
-    let mut f = File::open(path)?;
-    if f.metadata()?.len() != entry.size {
-        return Ok(false);
+fn set_mode(file: &File, mode: u32) -> Result<()> {
+    let mut perms = file.metadata()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(mode);
     }
+    #[cfg(not(unix))]
+    perms.set_readonly(mode & 0o200 == 0);
+    file.set_permissions(perms)?;
+    Ok(())
+}
+
+fn verified_file(path: &Path, entry: &Entry) -> Result<File> {
+    let mut f = guarded::open(path, false, false)?;
+    ensure!(f.metadata()?.len() == entry.size, "whole file size mismatch");
     let mut h = blake3::Hasher::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(h.finalize().as_bytes() == &entry.hash)
+    let count = std::io::copy(&mut (&mut f).take(entry.size), &mut h)?;
+    ensure!(count == entry.size && f.metadata()?.len() == entry.size && h.finalize().as_bytes() == &entry.hash, "whole file hash mismatch");
+    Ok(f)
 }
 
 fn check_staging(security: &Controller, path: &Path) -> Result<()> {
@@ -633,16 +675,14 @@ fn check_staging(security: &Controller, path: &Path) -> Result<()> {
 fn save(path: &Path, digest: &Digest, bits: &[u8], security: &Controller) -> Result<()> {
     security.live()?;
     let tmp = path.with_extension(format!("tmp-{:032x}", rand::random::<u128>()));
-    let mut f = private_file(&tmp)?;
+    let mut f = guarded::open(&tmp, true, true)?;
     security.track(&tmp);
     f.write_all(digest)?;
     f.write_all(bits)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(&tmp, path)?;
+    guarded::replace_state(&tmp, path)?;
     security.untrack(&tmp);
-    #[cfg(unix)]
-    File::open(path.parent().context("no parent")?)?.sync_all()?;
     Ok(())
 }
 

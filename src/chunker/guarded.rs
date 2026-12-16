@@ -1,0 +1,133 @@
+//! Keep parent directories open across operations and never follow a final
+//! symlink. Callers supply canonical roots and sanitized relative paths.
+use super::regular;
+use anyhow::{ensure, Context, Result};
+use std::{fs::File, path::Path};
+#[cfg(not(unix))]
+use std::fs;
+#[cfg(unix)]
+use rustix::fs::{self as at, AtFlags, Mode, OFlags};
+
+#[cfg(unix)]
+const DIR: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+#[cfg(unix)]
+pub(super) fn directory(path: &Path) -> Result<File> {
+    use std::path::Component;
+    ensure!(path.is_absolute(), "expected absolute directory");
+    let mut dir = at::open("/", DIR, Mode::empty())?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => dir = at::openat(&dir, name, DIR, Mode::empty())?,
+            _ => anyhow::bail!("unsafe directory"),
+        }
+    }
+    Ok(dir.into())
+}
+
+#[cfg(unix)]
+fn parent(path: &Path) -> Result<(File, &std::ffi::OsStr)> {
+    Ok((directory(path.parent().context("missing directory")?)?,
+        path.file_name().context("missing filename")?))
+}
+
+pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
+    #[cfg(unix)]
+    let file: File = {
+        let (dir, name) = parent(path)?;
+        let mut flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        flags |= if write { OFlags::WRONLY } else { OFlags::RDONLY };
+        if create {
+            flags |= OFlags::CREATE | OFlags::EXCL;
+        }
+        at::openat(dir, name, flags, Mode::from_raw_mode(0o600))?.into()
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        options.read(!write).write(write).create_new(create).open(path)?
+    };
+    let meta = file.metadata()?;
+    regular(&meta)?;
+    ensure!(meta.is_file(), "expected regular file");
+    Ok(file)
+}
+
+pub(super) fn single_link(file: &File) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(file.metadata()?.nlink() == 1, "hard-linked file");
+    }
+    #[cfg(not(unix))]
+    regular(&file.metadata()?)?;
+    Ok(())
+}
+
+pub(super) fn mkdir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = parent(path)?;
+        at::mkdirat(dir, name, Mode::from_raw_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    super::private_dir(path, false)?;
+    Ok(())
+}
+
+pub(super) fn replace_state(tmp: &Path, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = parent(path)?;
+        at::renameat(&dir, tmp.file_name().context("missing temporary name")?, &dir, name)?;
+        dir.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub(super) fn remove(path: &Path, is_dir: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let (dir, name) = parent(path)?;
+        let flags = if is_dir { AtFlags::REMOVEDIR } else { AtFlags::empty() };
+        at::unlinkat(dir, name, flags)?;
+    }
+    #[cfg(not(unix))]
+    if is_dir { fs::remove_dir(path)?; } else { fs::remove_file(path)?; }
+    Ok(())
+}
+
+// Linux links the exact open inode that passed BLAKE3 verification, even if
+// the staging name changes. Never fall back to an unchecked path on failure.
+pub(super) fn publish(file: &File, part: &Path, dst: &Path) -> Result<()> {
+    single_link(file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, name) = parent(dst)?;
+        let (staging, source) = parent(part)?;
+        let original = file.metadata()?;
+        let current = at::statat(&staging, source, AtFlags::SYMLINK_NOFOLLOW)?;
+        ensure!(current.st_dev == original.dev() && current.st_ino == original.ino(), "staging file changed");
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+            at::linkat(at::CWD, fd, &dir, name, AtFlags::SYMLINK_FOLLOW)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        at::linkat(staging, source, &dir, name, AtFlags::empty())?;
+    }
+    #[cfg(not(unix))]
+    fs::hard_link(part, dst)?;
+    Ok(())
+}
+
