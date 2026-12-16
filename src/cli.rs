@@ -31,6 +31,9 @@ pub enum Command {
         /// Serve an HTTPS link for 15 minutes instead of using QUIC
         #[arg(long)]
         web: bool,
+        /// Bind HTTPS only to loopback for a local gateway
+        #[arg(long, requires = "web")]
+        web_loopback: bool,
         /// Allow the secret HTTPS link and QR on redirected stderr
         #[arg(long, requires = "web")]
         allow_web_output: bool,
@@ -48,8 +51,9 @@ pub enum Command {
         max_bytes: Option<u64>,
         #[command(flatten)]
         peer: Peer,
-        #[arg(long, default_value = ".")]
-        out: PathBuf,
+        /// Destination folder (default: Downloads/Warpdrop)
+        #[arg(long)]
+        out: Option<PathBuf>,
         #[arg(long,default_value_t=4,value_parser=streams)]
         streams: usize,
     },

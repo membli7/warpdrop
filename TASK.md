@@ -16,7 +16,8 @@ See [VERIFICATION.md](VERIFICATION.md) for the tested inputs, raw logs and remai
 
 - [ ] Test native Windows and macOS on permitted hosts. Exercise permissions, hard links, locking support and terminal behavior.
 - [ ] Use two physical machines on a LAN for discovery and transfers, including ambiguous senders and interruptions.
-- [ ] Test QR handling, certificate inspection, form downloads, ZIP, upload limits and default 15-minute expiry on a phone.
+- [x] Confirm an Android round trip with synthetic bytes on the previous LAN test. The certificate warning was bypassed.
+- [ ] Test trusted QR handling, certificate inspection, form downloads, ZIP, upload limits and default 15-minute expiry on a phone.
 - [ ] Review the custom PAKE independently and obtain interoperable reference vectors. Resolve dependency maintenance and local filesystem risks in SECURITY.md.
 - [ ] Verify packaging, signing and installation before stable release.
 

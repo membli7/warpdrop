@@ -33,7 +33,29 @@ struct Share {
     slots: Arc<Semaphore>,
     quota: Arc<Semaphore>,
 }
+// Session-local counters. Never record a request URL, credential or peer address.
+#[derive(Default)]
+struct Guard {
+    probes: std::sync::atomic::AtomicUsize,
+    denied: std::sync::atomic::AtomicUsize,
+}
+impl Guard {
+    fn event(counter: &std::sync::atomic::AtomicUsize, label: &str) -> usize {
+        let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if total.is_power_of_two() {
+            eprintln!("Warpdrop security: {label} ({total} this session)");
+        }
+        total
+    }
+    fn denied(&self) -> Response {
+        Self::event(&self.denied, "rejected credential");
+        Status::UNAUTHORIZED.into_response()
+    }
+}
 fn router(s: Share) -> Router {
+    guarded_router(s, Arc::default())
+}
+fn guarded_router(s: Share, guard: Arc<Guard>) -> Router {
     Router::new()
         .route("/", get(|| async { Html(include_str!("index.html")) }))
         .route("/files", get(files))
@@ -42,28 +64,48 @@ fn router(s: Share) -> Router {
         .route("/upload", post(upload))
         .fallback(|| async { Status::NOT_FOUND })
         .layer(DefaultBodyLimit::max(32 << 20))
-        .layer(middleware::from_fn_with_state(s.clone(), authorize))
+        .layer(middleware::from_fn_with_state(
+            (s.clone(), guard),
+            authorize,
+        ))
         .with_state(s)
 }
-async fn authorize(State(s): State<Share>, req: Request, next: Next) -> Response {
+async fn authorize(
+    State((s, guard)): State<(Share, Arc<Guard>)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if matches!(req.uri().path(), "/.env" | "/.git/config" | "/wp-login.php") {
+        Guard::event(&guard.probes, "decoy path requested");
+        return Status::NOT_FOUND.into_response();
+    }
     // The public shell receives only a fragment. Native download forms keep
     // streaming in the browser without putting the credential in a URL.
     let path = req.uri().path();
     if path == "/archive" || path.starts_with("/file/") {
         if req.method() != axum::http::Method::POST {
-            return Status::UNAUTHORIZED.into_response();
+            return guard.denied();
         }
+        let Ok(permit) = s.slots.try_acquire() else {
+            return Status::TOO_MANY_REQUESTS.into_response();
+        };
         let (parts, body) = req.into_parts();
-        let Ok(bytes) = axum::body::to_bytes(body, 128).await else {
-            return Status::UNAUTHORIZED.into_response();
+        let Ok(Ok(bytes)) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(body, 128),
+        )
+        .await
+        else {
+            return guard.denied();
         };
         if !bool::from(
             bytes
                 .as_ref()
                 .ct_eq(format!("token={}", s.token).as_bytes()),
         ) {
-            return Status::UNAUTHORIZED.into_response();
+            return guard.denied();
         }
+        drop(permit);
         return secure(next.run(Request::from_parts(parts, Body::empty())).await);
     }
     if path != "/" {
@@ -73,7 +115,7 @@ async fn authorize(State(s): State<Share>, req: Request, next: Next) -> Response
             .map(HeaderValue::as_bytes)
             .unwrap_or_default();
         if !bool::from(provided.ct_eq(format!("Bearer {}", s.token).as_bytes())) {
-            return Status::UNAUTHORIZED.into_response();
+            return guard.denied();
         }
     }
     let _slot = if path == "/upload" {
@@ -213,10 +255,15 @@ async fn upload(State(s): State<Share>, Query(q): Query<Upload>, data: Bytes) ->
     else {
         return Status::PAYLOAD_TOO_LARGE;
     };
-    // Never create a browser-supplied executable name or overwrite a local file.
+    // Keep human-readable text directly accessible. Quarantine all other types.
+    let suffix = if q.name.ends_with(".txt") && std::str::from_utf8(&data).is_ok() {
+        ""
+    } else {
+        ".upload"
+    };
     let path = s
         .inbox
-        .join(format!("{:016x}-{}.upload", OsRng.next_u64(), q.name));
+        .join(format!("{:016x}-{}{suffix}", OsRng.next_u64(), q.name));
     let Ok(mut f) = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -271,12 +318,26 @@ pub async fn serve_with_options(
     allow_web_output: bool,
     seconds: u64,
 ) -> Result<()> {
+    serve_bound(src, port, allow_web_output, seconds, false).await
+}
+
+pub async fn serve_bound(
+    src: Arc<Source>,
+    port: u16,
+    allow_web_output: bool,
+    seconds: u64,
+    loopback: bool,
+) -> Result<()> {
     ensure!(
         std::io::stderr().is_terminal() || allow_web_output,
         "web pairing needs a terminal or --allow-web-output for private redirected stderr"
     );
     ensure!((1..=900).contains(&seconds), "invalid web lifetime");
-    let ip = lan_ip()?;
+    let ip = if loopback {
+        Ipv4Addr::LOCALHOST
+    } else {
+        lan_ip()?
+    };
     let listener = TcpListener::bind((ip, port))?;
     listener.set_nonblocking(true)?;
     let cert = rcgen::generate_simple_self_signed(vec![ip.to_string()])?;
@@ -289,8 +350,8 @@ pub async fn serve_with_options(
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
     let token = blake3::Hash::from_bytes(key).to_hex().to_string();
-    let inbox = std::env::current_dir()?.join(format!("warpdrop-inbox-{:016x}", OsRng.next_u64()));
-    private_dir(&inbox, false).context("create private upload folder")?;
+    let inbox = crate::downloads::destination()?;
+    private_dir(&inbox, true).context("create Downloads/Warpdrop")?;
     let url = format!("https://{}/#{token}", listener.local_addr()?);
     eprintln!("{}\n{url}\nVerify certificate SHA-256: {fingerprint}\nAnyone with the URL can download and upload. Inbox: {}\nExpires in {seconds} seconds. Ctrl+C to stop.",qr(&url)?,inbox.display());
     let service = router(Share {
@@ -310,6 +371,46 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn decoys_do_not_expose_files_or_lock_out_valid_clients() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = tmp.path().join("sample");
+        std::fs::write(&source, "private")?;
+        let guard = Arc::new(Guard::default());
+        let app = guarded_router(
+            Share {
+                source: Arc::new(Source::build(source, 32).await?),
+                inbox: tmp.path().to_owned(),
+                token: "test".into(),
+                slots: Arc::new(Semaphore::new(1)),
+                quota: Arc::new(Semaphore::new(1)),
+            },
+            guard.clone(),
+        );
+        for path in ["/.env", "/.git/config", "/wp-login.php"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty())?)
+                .await?;
+            assert_eq!(res.status(), Status::NOT_FOUND);
+            assert!(axum::body::to_bytes(res.into_body(), 128).await?.is_empty());
+        }
+        assert_eq!(guard.probes.load(std::sync::atomic::Ordering::Relaxed), 3);
+        for _ in 0..20 {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri("/files").body(Body::empty())?)
+                .await?;
+            assert!(res.status().is_client_error());
+        }
+        let req = Request::builder()
+            .uri("/files")
+            .header(header::AUTHORIZATION, "Bearer test")
+            .body(Body::empty())?;
+        assert_eq!(app.oneshot(req).await?.status(), Status::OK);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn token_and_zip() -> Result<()> {
         let tmp = tempfile::tempdir()?;

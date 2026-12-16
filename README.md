@@ -21,7 +21,7 @@ Share the freshly generated code privately. On the other computer, substitute th
 warpdrop recv 4-cobalt-anvil --out ./incoming
 ```
 
-A folder called photos arrives under incoming. Use a private output directory and keep other applications from modifying it during transfer. Fresh transfers refuse existing destinations. A successful session ends after one recipient. The short authentication string (SAS) is informational. The progress display can be brief and transfer does not wait for a comparison.
+A folder called photos arrives under incoming. Omit `--out` for Downloads/Warpdrop. Windows and Ubuntu WSL use the Windows Downloads known folder. Other systems default to ~/Downloads. Set WARPDROP_DOWNLOADS to an absolute Downloads parent to override discovery. Use a private output directory and keep other applications from modifying it during transfer. Fresh transfers refuse existing destinations. A successful session ends after one recipient. The short authentication string (SAS) is informational. The progress display can be brief and transfer does not wait for a comparison.
 
 If multicast is unavailable or multiple senders appear, use the address displayed by the sender.
 
@@ -59,7 +59,13 @@ The HTTPS server replaces the QUIC offer for this command. Scan the QR privately
 
 The page removes the secret fragment from the address bar and holds it in memory. Scan again after reloading. Listings and uploads use a bearer header. Downloads use a POST form so the browser can stream the response without putting the token in the request URL. Keep the original link private. The sender verifies file chunks before streaming them. If a file changes, a partial download may remain. Discard failed downloads.
 
-The browser lists files individually and can download a folder as a streamed ZIP. Uploaded files go in a new randomly named inbox in the current directory with a random prefix and .upload suffix. No uploads are launched. Uploads are limited to 32 MiB each and a 512 MiB session budget rounded up per MiB. The web page has no external dependencies.
+The browser lists files individually and can download a folder as a streamed ZIP. Browser uploads go into Downloads/Warpdrop with a random prefix to prevent collisions. UTF-8 files with a lowercase .txt extension keep that extension. Other uploads get a final .upload suffix. No uploads are launched. Uploads are limited to 32 MiB each and a 512 MiB session budget rounded up per MiB. The web page has no external dependencies.
+
+## Android test on this Windows computer
+
+Direct web mode still presents a self-signed LAN certificate. For the temporary Chrome test, run `node tools/phone-test.cjs --public-synthetic-test` in the project root and open the printed loopback page privately. This helper uses this machine's Ubuntu WSL, verified Linux executable, npm QR library and local cloudflared installation. It requires internet access. It binds Warpdrop to loopback and publishes a short-lived Cloudflare URL through a restricted gateway. Cloudflare can read the request and response content. Do not use personal files.
+
+The gateway shares only a generated Warpdrop-test.txt and accepts the same bytes back under a fixed filename. It closes after a match or session expiry. A successful return verifies the file in Windows Downloads/Warpdrop. No root certificates, firewall rules or browser exceptions are needed for this route.
 
 ## Limits and checks
 

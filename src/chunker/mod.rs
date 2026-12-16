@@ -79,7 +79,7 @@ pub fn sanitize(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn regular(meta: &fs::Metadata) -> Result<()> {
+pub(crate) fn regular(meta: &fs::Metadata) -> Result<()> {
     ensure!(
         !meta.is_symlink() && (meta.is_dir() || meta.is_file()),
         "symlink or special file"

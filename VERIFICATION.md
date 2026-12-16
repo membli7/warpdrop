@@ -1,5 +1,13 @@
 # Linux verification for Warpdrop 1.0.0-rc.1
 
+## Downloads update
+
+The [updated run](verification/linux-downloads-2026-12-16/run.log) supersedes the earlier release hash and inputs below. [New input hashes](verification/linux-downloads-2026-12-16/inputs.sha256), [release hash](verification/linux-downloads-2026-12-16/release.sha256), [smoke log](verification/linux-downloads-2026-12-16/smoke.log) and [audit](verification/linux-downloads-2026-12-16/audit.json) cover the Downloads/Warpdrop defaults, UTF-8 text uploads and loopback option. All 19 Rust and five JavaScript tests passed. The automated smoke test overrides the Downloads parent inside a temporary directory. A separate WSL check resolved /mnt/c/Users/ADMIN/Downloads/Warpdrop. The optional phone helper in tools is outside the automated Rust suite.
+
+The earlier direct Android test returned 46 matching bytes after the browser warning was bypassed. It did not authenticate the server on Android. A Cloudflare phone test exercises a different internet route. It does not establish trusted direct LAN HTTPS.
+
+## Earlier release run
+
 On 16 December 2026 the suite ran in Ubuntu on WSL2, using the Linux filesystem and Rust 1.100.1. Windows Application Control remained unchanged. The [input hashes](verification/linux-2026-12-16/inputs.sha256) identify the exact Cargo files, source and tests. This matters because the branch advanced during the session. The historical test report for c2e9456 has no matching raw logs in this checkout. The new run stands on its own.
 
 ## Results
@@ -42,6 +50,6 @@ A Python HTTPS client checked the displayed SHA-256 fingerprint against the pres
 
 ## Reproduce
 
-Run `WARPDROP_TEST_MDNS=1 bash tests/verify-linux.sh` in a Linux checkout with a C toolchain, stable Rust with Clippy and rustfmt, cargo-audit, Node and Python 3.11 or later. Use an isolated network with no other Warpdrop senders for the discovery check. The script records results under target/verification and compares input hashes before and after. Recheck the archived inputs from the project root with `sha256sum -c verification/linux-2026-12-16/inputs.sha256`. The repository requests LF line endings for these inputs. The release hash refers to the Linux build path. The local copy is at `target/linux-x86_64/warpdrop`.
+Run `WARPDROP_TEST_MDNS=1 bash tests/verify-linux.sh` in a Linux checkout with a C toolchain, stable Rust with Clippy and rustfmt, cargo-audit, Node and Python 3.11 or later. Use an isolated network with no other Warpdrop senders for the discovery check. The script records results under target/verification and compares input hashes before and after. Recheck the archived inputs from the project root with `sha256sum -c verification/linux-2026-12-16/inputs.sha256`. The repository requests LF line endings for these inputs. The release hash refers to the Linux build path. The local executable has since been updated.
 
 [Remaining release gates](TASK.md) include native platforms, a physical LAN and phone, independent protocol review and signed distribution. No power-loss, hostile-local-writer or production-readiness claim follows from these runs.

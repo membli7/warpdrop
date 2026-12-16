@@ -1,5 +1,11 @@
 # Warpdrop local continuation
 
+## Downloads and Android HTTPS test on 2026-12-16
+
+The previous phone run placed the return in a WSL temporary folder. The updated release uses Downloads/Warpdrop for browser uploads and the default recv destination. Explicit --out still wins. The [new Linux run](verification/linux-downloads-2026-12-16/run.log) passed, with a redirected temporary Downloads parent for automated tests. The executable resolved the actual Windows Downloads known folder in a separate WSL loopback check.
+
+The original self-signed certificate covered the Ubuntu NAT address. Chrome accessed a Windows Wi-Fi address and lacked trust in that issuer. Changing the address alone would leave a trust warning. For the approved synthetic-only test, the local browser helper uses a temporary Cloudflare HTTPS address and pins the loopback server certificate before forwarding. The public certificate and hostname check, file listing, test download and rejection of a different upload passed from the computer. DNS propagation required retries. No Windows trust, DNS or firewall settings changed. This test depends on internet access and does not give direct LAN addresses a publicly trusted certificate.
+
 ## Linux checks and corrections on 2026-12-16
 
 [Verification record](VERIFICATION.md) and [raw transcript](verification/linux-2026-12-16/run.log) supersede earlier status statements for the exact inputs in inputs.sha256. Rustfmt, strict Clippy, 19 Rust tests, the documentation command (zero tests), five Node tests and the locked optimized build passed in Ubuntu WSL2. Windows security settings were unchanged.

@@ -37,17 +37,19 @@ async fn main() -> Result<()> {
             chunk_size,
             no_compress,
             web: browser,
+            web_loopback,
             allow_web_output,
             web_seconds,
         } => {
             eprintln!("Hashing files...");
             let src = Arc::new(Source::build(path, chunk_size).await?);
             if browser {
-                return web::serve_with_options(
+                return web::serve_bound(
                     src,
                     port,
                     allow_web_output,
                     web_seconds.unwrap_or(900),
+                    web_loopback,
                 )
                 .await;
             }
@@ -59,7 +61,20 @@ async fn main() -> Result<()> {
             streams,
             accept,
             max_bytes,
-        } => get(peer, Some(out), streams, quiet, accept, max_bytes).await,
+        } => {
+            get(
+                peer,
+                Some(match out {
+                    Some(path) => path,
+                    None => warpdrop::downloads::destination()?,
+                }),
+                streams,
+                quiet,
+                accept,
+                max_bytes,
+            )
+            .await
+        }
         Command::Clip {
             action: Clip::Send { text, port },
         } => {

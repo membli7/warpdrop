@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Warpdrop · Encrypted test</title>
+<style>
+body{background:#0c2927;color:#eefbf7;font:17px/1.55 system-ui;margin:10vh auto;padding:24px;max-width:520px}
+small{color:#99edc6}a,label{display:block;background:#99edc6;color:#0c2927;padding:16px;margin:20px 0;border-radius:14px;font-weight:600}
+input{display:block;max-width:100%;margin-top:10px}[hidden]{display:none}h1{line-height:1.15}
+</style>
+<small>WARPDROP · ENCRYPTED TEST</small><h1>Phone round trip</h1>
+<p>Use only the generated text file. This test uses a temporary Cloudflare connection.</p>
+<a id="download" hidden download="Warpdrop-test.txt">Download Warpdrop-test.txt</a>
+<label id="upload" hidden>Send the downloaded file back<input type="file" id="file" accept=".txt"></label>
+<p role="status" id="status">Checking the encrypted file…</p>
+<script>
+(async () => {
+  const el = id => document.getElementById(id);
+  const status = el('status');
+  try {
+    const fragment = location.hash.slice(1);
+    history.replaceState(null, '', '/');
+    if (!/^[a-f0-9]{128}$/.test(fragment)) throw Error();
+    const keys = Uint8Array.from(fragment.match(/../g), x=>parseInt(x,16));
+    const token = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', keys)),
+                            x=>x.toString(16).padStart(2,'0')).join('');
+    const headers = {Authorization:'Bearer '+token};
+    const options = {headers,redirect:'error',credentials:'omit',cache:'no-store'};
+    const key = (raw,usage) => crypto.subtle.importKey('raw',raw,'AES-GCM',false,[usage]);
+    const incoming = await key(keys.slice(0,32),'decrypt');
+    const outgoing = await key(keys.slice(32),'encrypt');
+    keys.fill(0);
+    const params = (iv,direction) => ({name:'AES-GCM',iv,tagLength:128,
+      additionalData:new TextEncoder().encode('warpdrop-test-v1/'+direction)});
+    const response = await fetch('/parcel',options);
+    if (!response.ok) throw Error();
+    const packet = new Uint8Array(await response.arrayBuffer());
+    const sample = new Uint8Array(await crypto.subtle.decrypt(params(packet.slice(0,12),'download'),
+                                                              incoming,packet.slice(12)));
+    const link = el('download');
+    link.href = URL.createObjectURL(new Blob([sample],{type:'text/plain'}));
+    link.hidden = false;
+    el('upload').hidden = false;
+    status.textContent = 'File verified. Download it, then choose it above.';
+    el('file').onchange = async event => {
+      const picker = event.target;
+      const file = picker.files[0];
+      picker.value = '';
+      if (!file) return;
+      picker.disabled = true;
+      try {
+        if (file.size !== sample.length) throw Error();
+        const data = new Uint8Array(await file.arrayBuffer());
+        if (!data.every((byte,i)=>byte===sample[i])) throw Error();
+        const iv = crypto.getRandomValues(new Uint8Array(12));
+        const encrypted = await crypto.subtle.encrypt(params(iv,'return'),outgoing,data);
+        const body = new Uint8Array(12+encrypted.byteLength);
+        body.set(iv); body.set(new Uint8Array(encrypted),12);
+        status.textContent = 'Sending encrypted copy…';
+        const reply = await fetch('/return',{...options,method:'POST',body});
+        if (reply.status !== 201) throw Error();
+        link.hidden = true;
+        URL.revokeObjectURL(link.href);
+        status.textContent = 'Sent. Check the computer for a byte-for-byte match.';
+      } catch {
+        status.textContent = 'No confirmed return. Choose the file from this session or start a new test.';
+        picker.disabled = false;
+      }
+    };
+  } catch {
+    status.textContent = 'Could not authenticate the file. Stop and scan a fresh QR code.';
+  }
+})();
+</script></html>

@@ -113,7 +113,7 @@ def resume():
 def https():
     result = run("send", "sample", "--web")
     assert result.returncode and b"--allow-web-output" in result.stderr
-    assert b"https://" not in result.stderr and not list(Path().glob("warpdrop-inbox-*"))
+    assert b"https://" not in result.stderr and not Path("Downloads/Warpdrop").exists()
     with process("send", "sample", "--web", "--allow-web-output", stderr=sp.PIPE) as server:
         info = until(server.stderr.fileno(), rb"Ctrl\+C to stop\.").decode()
         host, port, token = re.search(r"https://([\d.]+):(\d+)/#([a-f0-9]+)", info).groups()
@@ -139,10 +139,14 @@ def https():
         status, archive = request("POST", "/archive", "token="+token)
         assert status == 200 and zipfile.ZipFile(io.BytesIO(archive)).read("sample/data") == payload
         assert request("POST", "/upload?name=item", payload, auth)[0] == 201
-        inbox, = Path().glob("warpdrop-inbox-*")
+        inbox = Path("Downloads/Warpdrop")
         assert inbox.stat().st_mode & 0o077 == 0
         item, = inbox.iterdir()
         assert item.read_bytes() == payload and item.suffix == ".upload"
+        for _ in range(2):
+            assert request("POST", "/upload?name=sample.txt", b"example", auth)[0] == 201
+        copies = list(inbox.glob("*-sample.txt"))
+        assert len(copies) == 2 and all(f.read_bytes() == b"example" for f in copies)
         server.send_signal(signal.SIGINT)
         assert server.wait(timeout=10) == 0
         print("PASS HTTPS fingerprint, token rejection, file, ZIP, upload, private inbox and stop")
@@ -158,6 +162,7 @@ def https():
 
 with tempfile.TemporaryDirectory() as tmp:
     os.chdir(tmp)
+    os.environ["WARPDROP_DOWNLOADS"] = str(Path(tmp) / "Downloads")
     payload = os.urandom(3145984)
     Path("sample").mkdir()
     Path("sample/data").write_bytes(payload)
@@ -182,6 +187,11 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result.stdout == "héllo".encode() and result.returncode == sender.wait(timeout=10) == 0
         print("PASS UTF-8 text")
     https()
+    with offer("send", "sample") as (sender, peer):
+        result = run("recv", *peer, "--accept")
+        assert result.returncode == sender.wait(timeout=10) == 0
+        assert Path("Downloads/Warpdrop/sample/data").read_bytes() == payload
+        print("PASS default CLI and browser Downloads/Warpdrop destination")
     resume()
     if os.getenv("WARPDROP_TEST_MDNS") == "1":
         with offer("clip", "send", "discovery") as (sender, peer):
