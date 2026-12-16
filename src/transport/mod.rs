@@ -118,6 +118,10 @@ pub fn tls_provider() -> Result<Arc<rustls::crypto::CryptoProvider>> {
     use rustls::crypto::CryptoProvider;
     if CryptoProvider::get_default().is_none() {
         // A concurrent caller may install the process default first.
+        #[expect(
+            deprecated,
+            reason = "rustls 0.23.49 deprecates ring for lacking post-quantum groups; retain the existing TLS provider until a separately tested migration"
+        )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     CryptoProvider::get_default()
