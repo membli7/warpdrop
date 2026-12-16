@@ -37,7 +37,51 @@ fn parent(path: &Path) -> Result<(File, &std::ffi::OsStr)> {
     ))
 }
 
+// FILE_FLAG_OPEN_REPARSE_POINT only protects the last component. Open
+// ancestors in order and deny delete sharing until the operation completes.
+#[cfg(windows)]
+fn pin_parents(path: &Path) -> Result<Vec<File>> {
+    let parent = path.parent().context("missing directory")?;
+    ensure!(parent.is_absolute(), "expected absolute directory");
+    let dirs: Vec<_> = parent.ancestors().collect();
+    dirs.into_iter().rev().map(directory).collect()
+}
+
+#[cfg(windows)]
+pub(super) fn lock_output(root: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let path = root.join(".warpdrop-lock");
+    let _parents = pin_parents(&path)?;
+    // Denying directory writes would also prevent our own checkpoint renames.
+    // CREATE_NEW never opens an existing link, and Windows releases the name
+    // when the last handle closes, including on abnormal process termination.
+    Ok(fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?)
+}
+
+#[cfg(windows)]
+fn directory(path: &Path) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = file.metadata()?;
+    regular(&meta)?;
+    ensure!(meta.is_dir(), "expected directory");
+    Ok(file)
+}
+
 pub(super) fn open(path: &Path, write: bool, create: bool) -> Result<File> {
+    #[cfg(windows)]
+    let _parents = pin_parents(path)?;
     #[cfg(unix)]
     let file: File = {
         let (dir, name) = parent(path)?;
@@ -115,6 +159,8 @@ pub(super) fn single_link(file: &File) -> Result<()> {
 
 #[cfg(windows)]
 pub(super) fn attributes(path: &Path, original: Option<&File>) -> Result<File> {
+    #[cfg(windows)]
+    let _parents = pin_parents(path)?;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::*;
     let file = fs::OpenOptions::new()
@@ -134,6 +180,8 @@ pub(super) fn attributes(path: &Path, original: Option<&File>) -> Result<File> {
 }
 
 pub(super) fn mkdir(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let _parents = pin_parents(path)?;
     #[cfg(unix)]
     {
         let (dir, name) = parent(path)?;
@@ -145,6 +193,12 @@ pub(super) fn mkdir(path: &Path) -> Result<()> {
 }
 
 pub(super) fn replace_state(tmp: &Path, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let _parents = pin_parents(path)?;
+    ensure!(
+        tmp.parent() == path.parent(),
+        "checkpoint directory mismatch"
+    );
     #[cfg(unix)]
     {
         let (dir, name) = parent(path)?;
@@ -157,11 +211,13 @@ pub(super) fn replace_state(tmp: &Path, path: &Path) -> Result<()> {
         dir.sync_all()?;
     }
     #[cfg(not(unix))]
-    fs::rename(tmp, path)?;
+    fs::rename(tmp, path).context("replace checkpoint")?;
     Ok(())
 }
 
 pub(super) fn remove(path: &Path, is_dir: bool) -> Result<()> {
+    #[cfg(windows)]
+    let _parents = pin_parents(path)?;
     #[cfg(unix)]
     {
         let (dir, name) = parent(path)?;
@@ -184,6 +240,8 @@ pub(super) fn remove(path: &Path, is_dir: bool) -> Result<()> {
 // Linux links the exact open inode that passed BLAKE3 verification, even if
 // the staging name changes. Never fall back to an unchecked path on failure.
 pub(super) fn publish(file: &File, part: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let _parents = (pin_parents(part)?, pin_parents(dst)?);
     single_link(file)?;
     ensure!(
         identity(file)? == identity(&open(part, false, false)?)?,

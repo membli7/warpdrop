@@ -381,3 +381,126 @@ async fn resume_after_staging_cleanup_rechecks_published_file() -> Result<()> {
     assert_eq!(fs::read_dir(out)?.count(), 1);
     Ok(())
 }
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::os::windows::fs::{symlink_dir, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    async fn sample(base: &Path) -> Result<Arc<Manifest>> {
+        let src = base.join("item");
+        fs::write(&src, b"good")?;
+        Ok(Source::build(src, 4).await?.manifest)
+    }
+
+    #[tokio::test]
+    async fn symlink_ancestor_is_rejected() -> Result<()> {
+        let tmp = tempdir()?;
+        let link = tmp.path().join("alias");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        let link = match symlink_dir(&outside, &link) {
+            Ok(()) => link,
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                // On machines without symlink privileges, inspect the OS compatibility
+                // link using only read-only path validation.
+                let users = PathBuf::from(std::env::var_os("PUBLIC").context("PUBLIC")?);
+                let link = users.parent().context("Users")?.join("All Users");
+                ensure!(
+                    link.symlink_metadata()?.is_symlink(),
+                    "no real symlink fixture"
+                );
+                let c = FailsafeController::ephemeral();
+                assert!(check_output_ancestors(&link.join("child"), &c).is_err());
+                assert!(c.reason().is_some());
+                assert!(
+                    checked(&link.parent().unwrap().canonicalize()?, "All Users/child").is_err()
+                );
+                assert!(regular(&link.symlink_metadata()?).is_err());
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let c = FailsafeController::ephemeral();
+        assert!(c.arm(&link.join("child")).is_err());
+        assert!(c.reason().is_some());
+        assert!(!outside.join("child").exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn junction_swap_cannot_redirect_partial_writes() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut r = Receiver::open(tmp.path().join("out"), sample(tmp.path()).await?).await?;
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("0"), b"safe")?;
+        fs::rename(&r.staging, tmp.path().join("held"))?;
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile","-NonInteractive","-Command",
+                "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:WD_LINK -Target $env:WD_TARGET | Out-Null"])
+            .env("WD_LINK",r.staging.to_string_lossy().trim_start_matches(r"\\?\"))
+            .env("WD_TARGET",&outside).status()?;
+        assert!(status.success());
+        assert!(regular(&r.staging.symlink_metadata()?).is_err());
+        assert!(guarded::open(&r.staging.join("0"), true, false).is_err());
+        assert!(r.write(0, false, b"good".to_vec()).await.is_err());
+        assert!(r.security.reason().is_some());
+        assert_eq!(fs::read(outside.join("0"))?, b"safe");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_sharing_violation_preserves_previous_snapshot() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut r = Receiver::open(tmp.path().join("out"), sample(tmp.path()).await?).await?;
+        let old = fs::read(&r.state)?;
+        let entries = fs::read_dir(&r.root)?.count();
+        assert!(r.write(0, false, b"good".to_vec()).await?);
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&r.state)?;
+        assert!(r.checkpoint().await.is_err());
+        assert_eq!(fs::read(&r.state)?, old);
+        assert_eq!(fs::read_dir(&r.root)?.count(), entries);
+        drop(reader);
+        // A reader sharing delete access must still see the complete old inode.
+        let mut snapshot = File::open(&r.state)?;
+        r.checkpoint().await?;
+        let mut bytes = Vec::new();
+        snapshot.read_to_end(&mut bytes)?;
+        assert_eq!(bytes, old);
+        let mut expected = old;
+        expected[32] = 1;
+        assert_eq!(fs::read(&r.state)?, expected);
+        assert_eq!(fs::read_dir(&r.root)?.count(), entries);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn checkpoint_hard_link_trips() -> Result<()> {
+        let tmp = tempdir()?;
+        let mut r = Receiver::open(tmp.path().join("out"), sample(tmp.path()).await?).await?;
+        let outside = tmp.path().join("outside");
+        fs::hard_link(&r.state, &outside)?;
+        let old = fs::read(&outside)?;
+        assert!(r.checkpoint().await.is_err());
+        assert!(r.security.reason().is_some());
+        assert_eq!(fs::read(outside)?, old);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn output_has_one_receiver() -> Result<()> {
+        let tmp = tempdir()?;
+        let m = sample(tmp.path()).await?;
+        let out = tmp.path().join("out");
+        let r = Receiver::open(out.clone(), m.clone()).await?;
+        assert!(Receiver::open(out.clone(), m.clone()).await.is_err());
+        drop(r);
+        Receiver::open(out, m).await?;
+        Ok(())
+    }
+}

@@ -348,7 +348,7 @@ fn valid(data: &[u8], c: &Chunk) -> bool {
 }
 
 // Check ancestors before creating anything, including the canary.
-pub(crate) fn output_root(out: &Path, security: &FailsafeController) -> Result<PathBuf> {
+fn check_output_ancestors(out: &Path, security: &FailsafeController) -> Result<()> {
     let absolute = std::path::absolute(out)?;
     let ancestors: Vec<_> = absolute.ancestors().collect();
     for path in ancestors.into_iter().rev() {
@@ -360,6 +360,11 @@ pub(crate) fn output_root(out: &Path, security: &FailsafeController) -> Result<P
             Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
+}
+
+pub(crate) fn output_root(out: &Path, security: &FailsafeController) -> Result<PathBuf> {
+    check_output_ancestors(out, security)?;
     private_dir(out, true)?;
     let root = out.canonicalize()?;
     check_root(&root, security)?;
@@ -408,7 +413,6 @@ pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
 // Checkpoints store a 32-byte manifest digest and LSB-first bitmap.
 pub struct Receiver {
     security: Controller,
-    #[cfg(unix)]
     _lock: File,
     root: PathBuf,
     state: PathBuf,
@@ -450,6 +454,9 @@ impl Receiver {
                     .context("cannot lock output directory for receipt")?;
                 dir
             };
+            #[cfg(windows)]
+            let lock =
+                guarded::lock_output(&root).context("cannot lock output directory for receipt")?;
             let state = root.join(format!(".warpdrop-{}.state", manifest.transfer_id));
             let staging = root.join(format!(".warpdrop-{}.part", manifest.transfer_id));
             let digest = *blake3::hash(&serde_json::to_vec(&*manifest)?).as_bytes();
@@ -558,7 +565,6 @@ impl Receiver {
             }
             let receiver = Self {
                 security: security.clone(),
-                #[cfg(unix)]
                 _lock: lock,
                 root,
                 state,
@@ -691,6 +697,7 @@ impl Receiver {
                 let published = verified_file(&dst, e)?;
                 guarded::check_link_pair(&published, &part)
                     .map_err(|e| security.trip(e.to_string()))?;
+                drop(file);
                 guarded::remove(&part, false)?;
                 guarded::single_link(&published).map_err(|e| security.trip(e.to_string()))?;
                 #[cfg(windows)]
