@@ -14,7 +14,12 @@ use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+// The labeled TLS exporter supplies the salt, and HKDF info scopes the
+// expanded key to this protocol version. Both labels are part of wire v1.
+pub(crate) const EXPORTER_LABEL: &[u8] = b"warpdrop-channel-bind";
+const KEY_INFO: &[u8] = b"warpdrop-v1-key";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -112,26 +117,27 @@ impl Pake {
         let mut hash = Sha512::new();
         hash.update(b"warpdrop-v1-password:");
         hash.update(code.as_bytes());
-        let mut wide: [u8; 64] = hash.finalize().into();
-        let password = Scalar::from_bytes_mod_order_wide(&wide);
-        wide.zeroize();
-        let secret = loop {
-            OsRng.fill_bytes(&mut wide);
-            let scalar = Scalar::from_bytes_mod_order_wide(&wide);
-            wide.zeroize();
-            if scalar != Scalar::ZERO {
-                break scalar;
-            }
-        };
-        let message = (secret * RISTRETTO_BASEPOINT_POINT + password * role.mask())
-            .compress()
-            .to_bytes();
-        Ok(Self {
+        let mut wide = Zeroizing::new(<[u8; 64]>::from(hash.finalize()));
+        let mut state = Self {
             role,
-            secret,
-            password,
-            message,
-        })
+            secret: Scalar::ZERO,
+            password: Scalar::from_bytes_mod_order_wide(&wide),
+            message: [0; 32],
+        };
+        wide.zeroize();
+        loop {
+            OsRng.fill_bytes(&mut *wide);
+            state.secret = Scalar::from_bytes_mod_order_wide(&wide);
+            wide.zeroize();
+            if state.secret == Scalar::ZERO {
+                continue;
+            }
+            let point = state.secret * RISTRETTO_BASEPOINT_POINT + state.password * role.mask();
+            if point != RistrettoPoint::identity() {
+                state.message = point.compress().to_bytes();
+                return Ok(state);
+            }
+        }
     }
 
     pub fn message(&self) -> [u8; 32] {
@@ -146,11 +152,11 @@ impl Pake {
         let point = CompressedRistretto(peer)
             .decompress()
             .ok_or(AuthError::InvalidPoint)?;
-        let unmasked = point - self.password * self.role.other().mask();
-        if point == RistrettoPoint::identity() || unmasked == RistrettoPoint::identity() {
+        let unmasked = Zeroizing::new(point - self.password * self.role.other().mask());
+        if point == RistrettoPoint::identity() || *unmasked == RistrettoPoint::identity() {
             return Err(AuthError::InvalidPoint);
         }
-        let mut shared = (self.secret * unmasked).compress().to_bytes();
+        let shared = Zeroizing::new((self.secret * *unmasked).compress().to_bytes());
         // Bind the ordered public transcript as well as the DH result.
         let (sender, receiver) = if self.role == Role::Sender {
             (self.message, peer)
@@ -161,19 +167,17 @@ impl Pake {
         transcript.update(b"warpdrop-v1-spake2-transcript");
         transcript.update(sender);
         transcript.update(receiver);
-        transcript.update(shared);
+        transcript.update(&shared[..]);
         transcript.update(self.password.as_bytes());
-        let mut ikm: [u8; 32] = transcript.finalize().into();
-        shared.zeroize();
-        let mut key = [0; 32];
-        Hkdf::<Sha256>::new(Some(ekm), &ikm)
-            .expand(b"warpdrop-v1-key", &mut key)
-            .expect("32-byte HKDF output is valid");
-        ikm.zeroize();
-        Ok(Session {
-            key,
+        let ikm = Zeroizing::new(<[u8; 32]>::from(transcript.finalize()));
+        let mut session = Session {
+            key: [0; 32],
             role: self.role,
-        })
+        };
+        Hkdf::<Sha256>::new(Some(ekm), &ikm[..])
+            .expand(KEY_INFO, &mut session.key)
+            .expect("32-byte HKDF output is valid");
+        Ok(session)
     }
 }
 
@@ -194,17 +198,15 @@ impl Session {
         self.mac(self.role.confirmation_label())
     }
     pub fn verify(&self, confirmation: &[u8; 32]) -> Result<(), AuthError> {
-        if bool::from(
-            self.mac(self.role.other().confirmation_label())
-                .ct_eq(confirmation),
-        ) {
+        let expected = Zeroizing::new(self.mac(self.role.other().confirmation_label()));
+        if bool::from(expected.ct_eq(confirmation)) {
             Ok(())
         } else {
             Err(AuthError::Confirmation)
         }
     }
     pub fn sas(&self) -> String {
-        let bytes = self.mac(b"warpdrop-v1-sas");
+        let bytes = Zeroizing::new(self.mac(b"warpdrop-v1-sas"));
         format!("{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
     }
 }
@@ -256,11 +258,17 @@ mod tests {
     }
     #[test]
     fn rejects_invalid_and_identity_points() {
-        for point in [[255; 32], [0; 32]] {
-            assert!(Pake::start(Role::Sender, "4-cobalt-anvil")
-                .unwrap()
-                .finish(point, &[7; 32])
-                .is_err());
+        for role in [Role::Sender, Role::Receiver] {
+            let start = || Pake::start(role, "4-cobalt-anvil").unwrap();
+            let mask_only = (start().password * role.other().mask())
+                .compress()
+                .to_bytes();
+            for point in [[255; 32], [0; 32], mask_only] {
+                assert!(matches!(
+                    start().finish(point, &[7; 32]),
+                    Err(AuthError::InvalidPoint)
+                ));
+            }
         }
     }
     #[test]

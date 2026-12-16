@@ -404,10 +404,10 @@ pub async fn serve_protected(
         cert.key_pair.serialize_der(),
     )
     .await?;
-    let mut key = [0u8; 32];
-    OsRng.fill_bytes(&mut key);
+    let mut key = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *key);
     let mut token = Zeroizing::new(String::with_capacity(64));
-    for b in &key {
+    for b in key.iter() {
         use std::fmt::Write;
         write!(&mut *token, "{b:02x}")?;
     }

@@ -1,6 +1,6 @@
 use crate::{
     chunker::{Manifest, Receiver, Source},
-    crypto::{validate_code, Pake, Role},
+    crypto::{validate_code, Pake, Role, EXPORTER_LABEL},
     security::{Controller, FailsafeController},
 };
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -332,12 +332,35 @@ impl Wire {
     }
 }
 
+// A caller can drop the future at any await, bypassing the error handler.
+// Keep exclusive ownership of the controller's PAKE slots through cleanup.
+struct Handshake<'a> {
+    security: &'a FailsafeController,
+    _slot: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Handshake<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        let mut keys = self.security.secrets.lock().unwrap();
+        keys.pake.zeroize();
+        keys.session.zeroize();
+    }
+}
+
 async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Result<Wire> {
+    let security = &p.security;
+    let handshake = Handshake {
+        security,
+        _slot: security
+            .handshake
+            .try_lock()
+            .context("authentication already in progress")?,
+    };
     p.send_modify(|v| {
         v.peer = c.remote_address().to_string();
         v.state = "Handshaking";
     });
-    let security = &p.security;
     let ip = c.remote_address().ip();
     ensure!(!security.blocked(ip), "blocked peer");
     let result = timeout(Duration::from_secs(15), async {
@@ -359,13 +382,14 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
             let mut keys = security.secrets.lock().unwrap();
             security.live()?;
             let mut ekm = zeroize::Zeroizing::new([0; 32]);
-            c.export_keying_material(&mut *ekm, b"warpdrop-channel-bind", b"")
+            c.export_keying_material(&mut *ekm, EXPORTER_LABEL, b"")
                 .map_err(|_| anyhow!("export failed"))?;
             let pake = keys.pake.take().context("cancelled")?;
             keys.session.insert(pake.finish(peer, &ekm)?).confirmation()
         };
-        wire.send(CONFIRM, &confirmation).await?;
-        let proof = wire.fixed(CONFIRM).await?;
+        let confirmation = zeroize::Zeroizing::new(confirmation);
+        wire.send(CONFIRM, &confirmation[..]).await?;
+        let proof = zeroize::Zeroizing::new(wire.fixed(CONFIRM).await?);
         ensure!(!security.blocked(ip), "blocked peer");
         let sas = {
             let mut keys = security.secrets.lock().unwrap();
@@ -379,11 +403,10 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         Ok::<_, anyhow::Error>(wire)
     })
     .await;
+    drop(handshake);
     match result {
         Ok(Ok(w)) => Ok(w),
         _ => {
-            use zeroize::Zeroize;
-            security.secrets.lock().unwrap().zeroize();
             security.incident(ip, false, "SPAKE2");
             c.close(1u32.into(), b"authentication failed");
             bail!("authentication failed: check code and peer")
@@ -663,6 +686,89 @@ async fn receive_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CODE: &str = "4-cobalt-anvil";
+
+    #[tokio::test]
+    async fn cancelling_handshake_wipes_pending_secrets() -> Result<()> {
+        for wait_for_confirmation in [false, true] {
+            let server = listen(0)?;
+            let addr = (Ipv4Addr::LOCALHOST, server.local_addr()?.port()).into();
+            let p = report();
+            let mut receiver =
+                Box::pin(receive(addr, CODE, None, 1, p.clone(), |_| unreachable!()));
+            let peer = async {
+                let conn = server.accept().await.context("closed")?.await?;
+                let (tx, rx) = conn.accept_bi().await?;
+                let mut wire = Wire(tx, rx);
+                wire.fixed::<32>(PAKE).await?;
+                if wait_for_confirmation {
+                    let pake = Pake::start(Role::Sender, CODE)?;
+                    wire.send(PAKE, &pake.message()).await?;
+                    wire.fixed::<32>(CONFIRM).await?;
+                }
+                Ok::<_, anyhow::Error>((conn, wire))
+            };
+            let _hold_peer = tokio::select! {
+                result = &mut receiver => panic!("receiver finished early: {result:?}"),
+                result = timeout(Duration::from_secs(5), peer) => result??,
+            };
+            assert!(!p.security.cleared());
+            drop(receiver);
+            assert!(p.security.cleared());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wrong_exporter_and_premature_manifest_fail_before_consent() -> Result<()> {
+        for premature in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let file = tmp.path().join("fixture");
+            std::fs::write(&file, b"fixture")?;
+            let source = Source::build(file, 16).await?;
+            let manifest = serde_json::to_vec(&*source.manifest)?;
+            let out = tmp.path().join("out");
+            let server = listen(0)?;
+            let addr = (Ipv4Addr::LOCALHOST, server.local_addr()?.port()).into();
+            let p = report();
+            let receiver = receive(addr, CODE, Some(out.clone()), 1, p.clone(), |_| {
+                panic!("unauthenticated manifest reached consent")
+            });
+            let peer = async {
+                let conn = server.accept().await.context("closed")?.await?;
+                let (tx, rx) = conn.accept_bi().await?;
+                let mut wire = Wire(tx, rx);
+                let pake = Pake::start(Role::Sender, CODE)?;
+                wire.send(PAKE, &pake.message()).await?;
+                let mut ekm = [0; 32];
+                conn.export_keying_material(&mut ekm, b"warpdrop-channel-bind", b"")
+                    .unwrap();
+                ekm[0] ^= 1;
+                let session = pake.finish(wire.fixed(PAKE).await?, &ekm)?;
+                assert!(session.verify(&wire.fixed(CONFIRM).await?).is_err());
+                if !premature {
+                    wire.send(CONFIRM, &session.confirmation()).await?;
+                }
+                wire.send(MANIFEST, &manifest).await?;
+                conn.closed().await;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, sent) = timeout(Duration::from_secs(5), async {
+                tokio::join!(receiver, peer)
+            })
+            .await?;
+            sent?;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("authentication failed"));
+            assert!(p.security.cleared());
+            assert!(p.borrow().sas.is_empty());
+            assert!(!out.exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn reject_oversize_data_before_payload_allocation() {

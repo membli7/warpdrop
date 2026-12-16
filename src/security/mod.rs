@@ -70,6 +70,7 @@ impl Canary {
 
 pub struct FailsafeController {
     pub(crate) secrets: Mutex<Zeroizing<Secrets>>,
+    pub(crate) handshake: tokio::sync::Mutex<()>,
     owner: Mutex<Option<IpAddr>>,
     peers: DashMap<IpAddr, BlockEntry>,
     incidents: AtomicUsize,
@@ -114,6 +115,7 @@ impl FailsafeController {
     fn build(max: u64, audit: Option<audit::Audit>, traps: bool) -> Controller {
         Arc::new(Self {
             secrets: Mutex::new(Zeroizing::new(Secrets::default())),
+            handshake: tokio::sync::Mutex::new(()),
             owner: Mutex::default(),
             peers: DashMap::new(),
             incidents: AtomicUsize::new(0),
