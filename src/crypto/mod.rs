@@ -11,7 +11,7 @@ use curve25519_dalek::{
 };
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rand::{rngs::OsRng, Rng};
+use rand::{rngs::OsRng, Rng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -40,7 +40,7 @@ impl Role {
         };
         // Hash to a point, never to a scalar times the generator: nobody may
         // know the masks' discrete logarithms.
-        RistrettoPoint::hash_from_bytes::<Sha512>(label)
+        RistrettoPoint::from_uniform_bytes(&Sha512::digest(label).into())
     }
 
     fn other(self) -> Self {
@@ -112,9 +112,13 @@ impl Pake {
         let mut hash = Sha512::new();
         hash.update(b"warpdrop-v1-password:");
         hash.update(code.as_bytes());
-        let password = Scalar::from_hash(hash);
+        let mut wide: [u8; 64] = hash.finalize().into();
+        let password = Scalar::from_bytes_mod_order_wide(&wide);
+        wide.zeroize();
         let secret = loop {
-            let scalar = Scalar::random(&mut OsRng);
+            OsRng.fill_bytes(&mut wide);
+            let scalar = Scalar::from_bytes_mod_order_wide(&wide);
+            wide.zeroize();
             if scalar != Scalar::ZERO {
                 break scalar;
             }
