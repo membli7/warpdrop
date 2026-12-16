@@ -1,5 +1,5 @@
 use crate::{
-    chunker::{Manifest, Receiver, Source},
+    chunker::{Manifest, Receiver, Source, MAX_CHUNK},
     crypto::{validate_code, Pake, Role, EXPORTER_LABEL},
     security::{Controller, FailsafeController},
 };
@@ -30,7 +30,13 @@ use tokio::{
 
 const ALPN: &[u8] = b"warpdrop/1";
 const SERVICE: &str = "_warpdrop._udp.local.";
-const MAX_MANIFEST: usize = 32 << 20;
+const FRAME_OVERHEAD: usize = 64 << 10;
+// The first manifest carries the chunk size, so only the protocol ceiling
+// is available until that frame has been decoded.
+const MAX_FRAME: usize = MAX_CHUNK + FRAME_OVERHEAD;
+const IO_TIMEOUT: Duration = Duration::from_secs(90);
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(120);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_CLIP: usize = 8 << 20;
 const PAKE: u8 = 1;
 const CONFIRM: u8 = 2;
@@ -291,18 +297,33 @@ fn decode_header(header: [u8; 5], kind: u8, limit: usize) -> Result<usize> {
     }
     ensure!(header[0] == kind, "unexpected message {}", header[0]);
     let payload_len = u32::from_be_bytes(header[1..].try_into()?) as usize;
-    let body_len = if kind == DATA {
-        payload_len.checked_sub(5).context("short data frame")?
-    } else {
-        payload_len
-    };
-    ensure!(body_len <= limit, "oversize frame");
+    ensure!(payload_len <= MAX_FRAME, "oversize frame");
+    match kind {
+        DATA => {
+            ensure!((1..=MAX_CHUNK).contains(&limit), "invalid chunk size");
+            ensure!(payload_len <= limit + FRAME_OVERHEAD, "oversize frame");
+            // v1 sends compressed data only when smaller than the original.
+            ensure!(payload_len >= 5, "short data frame");
+            ensure!(payload_len <= limit + 5, "oversize frame");
+        }
+        MANIFEST | CLIP => ensure!(payload_len <= limit, "oversize frame"),
+        PAKE | CONFIRM | ACK | BITMAP | DONE => {
+            ensure!(payload_len == limit, "invalid frame length");
+        }
+        _ => bail!("unknown frame type"),
+    }
     Ok(payload_len)
 }
 
 struct Wire(SendStream, RecvStream);
 impl Wire {
     async fn send(&mut self, kind: u8, body: &[u8]) -> Result<()> {
+        timeout(IO_TIMEOUT, self.write_frame(kind, body))
+            .await
+            .context("frame write timed out")?
+    }
+    async fn write_frame(&mut self, kind: u8, body: &[u8]) -> Result<()> {
+        ensure!(body.len() <= MAX_FRAME, "oversize frame");
         let mut header = [kind; 5];
         header[1..].copy_from_slice(&u32::try_from(body.len())?.to_be_bytes());
         self.0.write_all(&header).await?;
@@ -318,7 +339,10 @@ impl Wire {
             other => other?,
         };
         let n = decode_header(h, kind, limit)?;
-        let mut data = vec![0; n];
+        let mut data = Vec::new();
+        data.try_reserve_exact(n)
+            .context("frame allocation failed")?;
+        data.resize(n, 0);
         if n > 0 {
             self.1.read_exact(&mut data).await?;
         }
@@ -342,7 +366,11 @@ struct Handshake<'a> {
 impl Drop for Handshake<'_> {
     fn drop(&mut self) {
         use zeroize::Zeroize;
-        let mut keys = self.security.secrets.lock().unwrap();
+        let mut keys = self
+            .security
+            .secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         keys.pake.zeroize();
         keys.session.zeroize();
     }
@@ -372,14 +400,21 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         let mut wire = Wire(tx, rx);
         ensure!(!security.blocked(ip), "blocked peer");
         let message = {
-            let mut keys = security.secrets.lock().unwrap();
+            let mut keys = security
+                .secrets
+                .lock()
+                .map_err(|_| anyhow!("secret lock poisoned"))?;
             security.live()?;
             keys.pake.insert(Pake::start(role, code)?).message()
         };
         wire.send(PAKE, &message).await?;
         let peer = wire.fixed(PAKE).await?;
+        ensure!(!security.blocked(ip), "blocked peer");
         let confirmation = {
-            let mut keys = security.secrets.lock().unwrap();
+            let mut keys = security
+                .secrets
+                .lock()
+                .map_err(|_| anyhow!("secret lock poisoned"))?;
             security.live()?;
             let mut ekm = zeroize::Zeroizing::new([0; 32]);
             c.export_keying_material(&mut *ekm, EXPORTER_LABEL, b"")
@@ -392,7 +427,10 @@ async fn authenticate(c: &Connection, role: Role, code: &str, p: &Report) -> Res
         let proof = zeroize::Zeroizing::new(wire.fixed(CONFIRM).await?);
         ensure!(!security.blocked(ip), "blocked peer");
         let sas = {
-            let mut keys = security.secrets.lock().unwrap();
+            let mut keys = security
+                .secrets
+                .lock()
+                .map_err(|_| anyhow!("secret lock poisoned"))?;
             security.live()?;
             let session = keys.session.take().context("cancelled")?;
             session.verify(&proof)?;
@@ -439,11 +477,17 @@ pub async fn send(
             incoming.refuse();
             continue;
         }
-        let conn = timeout(
+        let connection = timeout(
             Duration::from_secs(15),
             std::future::IntoFuture::into_future(incoming),
         )
-        .await??;
+        .await;
+        let conn = match connection {
+            Ok(Ok(conn)) => conn,
+            _ if retry => continue,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(e) => return Err(e.into()),
+        };
         match authenticate(&conn, Role::Sender, code, &p).await {
             Ok(ctl) => break (conn, ctl),
             Err(_) if retry => {
@@ -460,14 +504,15 @@ pub async fn send(
         Offer::Files(src) => {
             let m = &src.manifest;
             p.security.manifest(m)?;
+            m.validate()?;
             let json = serde_json::to_vec(&**m)?;
             ensure!(
-                json.len() <= MAX_MANIFEST,
+                json.len() <= m.chunk_size + FRAME_OVERHEAD,
                 "manifest too large, increase chunk size"
             );
             ctl.send(MANIFEST, &json).await?;
             let n = m.chunks.len().div_ceil(8);
-            let bits = Arc::new(timeout(Duration::from_secs(600), ctl.recv(BITMAP, n)).await??);
+            let bits = Arc::new(timeout(VERIFY_TIMEOUT, ctl.recv(BITMAP, n)).await??);
             ensure!(bits.len() == n, "invalid resume length");
             p.send_modify(|v| v.start(m, &bits));
             let next = Arc::new(AtomicUsize::new(0));
@@ -492,7 +537,7 @@ pub async fn send(
                             continue;
                         }
                         if wire.is_none() {
-                            let (tx, rx) = c.open_bi().await?;
+                            let (tx, rx) = timeout(IO_TIMEOUT, c.open_bi()).await??;
                             wire = Some(Wire(tx, rx));
                             active = Some(Active::new(&p));
                         }
@@ -506,8 +551,7 @@ pub async fn send(
                         for attempt in 0..=3 {
                             p.security.charge(src.manifest.chunks[i].len as u64)?;
                             w.send(DATA, &body).await?;
-                            let ack: [u8; 5] =
-                                timeout(Duration::from_secs(90), w.fixed(ACK)).await??;
+                            let ack: [u8; 5] = timeout(IO_TIMEOUT, w.fixed(ACK)).await??;
                             ensure!(ack[..4] == id, "wrong chunk acknowledgment");
                             if ack[4] == 0 {
                                 break;
@@ -539,7 +583,7 @@ pub async fn send(
         }
     }
     ctl.send(DONE, &[]).await?;
-    ctl.fixed::<0>(DONE).await?;
+    timeout(VERIFY_TIMEOUT, ctl.fixed::<0>(DONE)).await??;
     ctl.0.finish()?;
     conn.close(0u32.into(), b"complete");
     p.send_modify(|v| v.state = "Complete");
@@ -568,11 +612,16 @@ pub async fn receive(
     let conn = timeout(Duration::from_secs(15), ep.connect(addr, "warpdrop.local")?).await??;
     let mut ctl = authenticate(&conn, Role::Receiver, code, &p).await?;
     let text = if let Some(out) = out {
-        let payload = timeout(Duration::from_secs(90), ctl.recv(MANIFEST, MAX_MANIFEST)).await??;
+        let payload = timeout(IO_TIMEOUT, ctl.recv(MANIFEST, MAX_FRAME)).await??;
         let m: Arc<Manifest> = Arc::new(serde_json::from_slice(&payload)?);
+        ensure!(
+            m.chunk_size <= MAX_CHUNK && payload.len() <= m.chunk_size + FRAME_OVERHEAD,
+            "oversize manifest"
+        );
+        drop(payload);
         p.security.manifest(&m)?;
         m.validate()?;
-        let root = &m.files[0];
+        let root = m.files.first().context("empty manifest")?;
         let destination = std::path::absolute(&out)?.join(&root.rel_path);
         if !confirm(IncomingFileOffer {
             name: &root.rel_path,
@@ -605,9 +654,8 @@ pub async fn receive(
         receiver.finish().await?;
         None
     } else {
-        let text =
-            String::from_utf8(timeout(Duration::from_secs(90), ctl.recv(CLIP, MAX_CLIP)).await??)?;
-        ctl.fixed::<0>(DONE).await?;
+        let text = String::from_utf8(timeout(IO_TIMEOUT, ctl.recv(CLIP, MAX_CLIP)).await??)?;
+        timeout(IO_TIMEOUT, ctl.fixed::<0>(DONE)).await??;
         Some(text)
     };
     ctl.send(DONE, &[]).await?;
@@ -615,6 +663,18 @@ pub async fn receive(
     let _ = timeout(Duration::from_secs(5), conn.closed()).await;
     p.send_modify(|v| v.state = "Complete");
     Ok(text)
+}
+
+// Opening streams, repeated chunks and partial headers must not extend a
+// stalled transfer. Long transfers remain live while verified bytes advance.
+async fn progress_deadline(mut progress: watch::Receiver<Progress>) -> Result<()> {
+    let mut bytes = progress.borrow_and_update().bytes;
+    loop {
+        bytes = timeout(PROGRESS_TIMEOUT, progress.wait_for(|v| v.bytes > bytes))
+            .await
+            .context("sender idle")??
+            .bytes;
+    }
 }
 
 async fn receive_pool(
@@ -629,22 +689,32 @@ async fn receive_pool(
     // Keep the control read pinned. Dropping a partial read on each incoming
     // stream would lose frame boundaries.
     let done = ctl.fixed::<0>(DONE);
-    tokio::pin!(done);
+    let idle = progress_deadline(p.subscribe());
+    tokio::pin!(done, idle);
     loop {
         tokio::select! {
-            result = &mut done => {result?; break;}
+            result = &mut idle => return result,
+            result = &mut done => {
+                result?;
+                ensure!(p.borrow().bytes == m.total_bytes, "premature transfer completion");
+                break;
+            }
             Some(job) = pool.join_next(), if !pool.is_empty() => {job??;}
             stream = conn.accept_bi(), if pool.len() < streams => {
                 let (tx, input) = stream?;
                 pool.spawn(receive_data(Wire(tx,input),rx.clone(),m.clone(),p.clone()));
             }
             _ = tokio::signal::ctrl_c() => bail!("cancelled, checkpointing received data"),
-            _ = tokio::time::sleep(Duration::from_secs(120)), if pool.is_empty() => bail!("sender idle"),
         }
     }
-    while let Some(job) = pool.join_next().await {
-        job??;
-    }
+    timeout(IO_TIMEOUT, async {
+        while let Some(job) = pool.join_next().await {
+            job??;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("data streams did not finish")??;
     Ok(())
 }
 
@@ -656,7 +726,7 @@ async fn receive_data(
 ) -> Result<()> {
     let _active = Active::new(&p);
     loop {
-        let data = timeout(Duration::from_secs(90), wire.recv(DATA, m.chunk_size)).await??;
+        let data = timeout(IO_TIMEOUT, wire.recv(DATA, m.chunk_size)).await??;
         if data.is_empty() {
             wire.0.finish()?;
             break;
@@ -688,6 +758,76 @@ mod tests {
     use super::*;
 
     const CODE: &str = "4-cobalt-anvil";
+
+    #[tokio::test(start_paused = true)]
+    async fn only_verified_progress_extends_idle_deadline() {
+        let p = report();
+        let idle = tokio::spawn(progress_deadline(p.subscribe()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(100)).await;
+        p.send_modify(|v| v.bytes = 1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert!(!idle.is_finished());
+        drop(Active::new(&p));
+        let error = timeout(Duration::from_secs(21), idle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "sender idle");
+    }
+
+    #[test]
+    fn reject_invalid_control_lengths_before_allocation() {
+        for (kind, limit) in [
+            (PAKE, 32),
+            (CONFIRM, 32),
+            (BITMAP, 8),
+            (ACK, 5),
+            (DONE, 0),
+            (CLIP, MAX_CLIP),
+            (MANIFEST, MAX_FRAME),
+        ] {
+            let decode = |n: usize| {
+                let [a, b, c, d] = (n as u32).to_be_bytes();
+                decode_header([kind, a, b, c, d], kind, limit)
+            };
+            assert_eq!(decode(limit).unwrap(), limit);
+            assert!(decode(limit + 1).is_err());
+            assert!(decode(u32::MAX as usize).is_err());
+            if limit > 0 && !matches!(kind, CLIP | MANIFEST) {
+                assert!(decode(limit - 1).is_err());
+            }
+        }
+        assert!(decode_header([DATA, 0, 0, 0, 5], DATA, usize::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_data_is_not_clean_eof() -> Result<()> {
+        let server = listen(0)?;
+        let client = client(1)?;
+        let addr = (Ipv4Addr::LOCALHOST, server.local_addr()?.port()).into();
+        let connect = client.connect(addr, "warpdrop.local")?;
+        let accept =
+            async { Ok::<_, anyhow::Error>(server.accept().await.context("closed")?.await?) };
+        let (sender, receiver) = timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, accept)
+        })
+        .await?;
+        let (sender, receiver) = (sender?, receiver?);
+        timeout(Duration::from_secs(5), async {
+            for bytes in [&[DATA, 0, 0][..], &[DATA, 0, 0, 0, 6, 1, 2]] {
+                let (mut tx, _rx) = sender.open_bi().await?;
+                tx.write_all(bytes).await?;
+                tx.finish()?;
+                let (tx, rx) = receiver.accept_bi().await?;
+                assert!(Wire(tx, rx).recv(DATA, 32).await.is_err());
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    }
 
     #[tokio::test]
     async fn cancelling_handshake_wipes_pending_secrets() -> Result<()> {
