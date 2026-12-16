@@ -1,6 +1,6 @@
 # Security review of Warpdrop 1.0.0-rc.1
 
-Review date 2026-12-16. Scope includes the source tree, dependency lockfile and local checks listed in TASK.md. This is a developer review. The complete program did not build in the current Windows environment. No independent cryptographic assessment, full dependency advisory scan, network penetration test or production sign-off was completed.
+Review date 2026-12-16. Scope includes the source tree, dependency lockfile and local checks listed in TASK.md. This is a developer review. Native Windows verification remains blocked by Application Control. WORKLOG.md records successful Linux build and test results and a dependency advisory scan for `c2e9456`; these are historical results, not a validation of the later TLS-provider changes at `4461fac`. No independent cryptographic assessment, network penetration test or production sign-off was completed.
 
 ## Release blockers
 
@@ -19,7 +19,9 @@ Review date 2026-12-16. Scope includes the source tree, dependency lockfile and 
 
 ## Supply chain
 
-All 225 cached registry archive files matched the SHA-256 values in Cargo.lock. This verifies consistency with the lockfile only. The locked quinn-proto 0.11.19 is above the patched floor 0.11.14 for [RUSTSEC-2026-0037](https://rustsec.org/advisories/RUSTSEC-2026-0037.html). cargo-audit was unavailable. A current RustSec database scan and human dependency review remain required before release.
+The original review checked 225 cached registry archives against the then-current lockfile; that count predates the dependency updates. WORKLOG.md entry 22 records a Linux cargo-audit scan of 226 packages at `c2e9456`, using RustSec revision `e6a4960f4`, with zero vulnerability matches and four warnings. The manifest and lockfile are unchanged between that revision and `4461fac`. This is a historical scan, not a claim about current advisory coverage or an absence of risk. cargo-audit is unavailable on the current Windows host. A fresh scan and review of the four warnings remain release gates.
+
+The later TLS changes select explicit rustls providers and share signature-verification algorithms. One narrowly scoped deprecation expectation retains the ring constructor pending a separately tested provider migration. Strict Clippy and runtime verification of these changes remain pending; suppressing that diagnostic does not establish security or post-quantum support.
 
 ## Relevant source
 

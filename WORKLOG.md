@@ -1,5 +1,13 @@
 # Warpdrop local continuation
 
+## Current documentation and Windows verification — 2026-12-16
+
+Checked source revision `4461fac` on `review/receiver-consent` with cargo/rustc 1.100.1. Formatting passed. All five browser UI tests passed outside the sandbox after the initial Node test subprocess was blocked with EPERM. Strict Clippy (`--locked --offline --all-targets -- -D warnings`) was blocked by Windows Application Control error 4551 for zstd-sys, including outside the sandbox. All-target tests (`--locked --offline --all-targets --no-fail-fast`) and separate documentation tests (`--locked --offline --doc`) were blocked by the paste build program with the same error. The locked offline release build was blocked by parking_lot_core with error 4551. No application Rust tests ran and no current release binary was produced. cargo-audit is not installed. No host security policy was changed.
+
+Updated README.md, SECURITY.md and TASK.md to distinguish these current results from the recorded Linux verification at `c2e9456` in entry 22 below. Confirmed that Cargo.toml and Cargo.lock are unchanged between that revision and HEAD; later TLS source changes still require validation. Verified the Git bundle and compared its tree with `679f946`: only the tracked bundle differs, so its source is already represented in the repository. No source or dependency changes, commit or push were made during this update.
+
+## Earlier continuation record
+
 1. Verified the original checkout on main at 679f9468215cf93dbf5ed5388fc1070f40ff178d, clean and two commits ahead of its local origin/main. The tracked bundle verified as complete and resolves to 6366b5733e0860b7c2de778b12ecb81bdb915d44. Cloned it to this sibling directory. Comparing git ls-tree showed identical source, tests, manifests and documentation. The original additionally tracks the bundle.
 2. Ran cargo build --locked --offline in this new checkout. Windows Application Control blocked quote 1.0.47 build_script_build before execution (OS error 4551). No matching Windows Warpdrop executable was found under the original target directory.
 3. Ran node --test tests/web-ui.test.mjs. All three baseline tests passed with process creation permitted. At 64b5439, the browser now names each download for assistive technology, reports batch progress, permits reselecting the same file after errors and gives recovery instructions. Updated assertions passed, 3/3.

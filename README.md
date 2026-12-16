@@ -2,7 +2,7 @@
 
 Warpdrop is a Rust 2021 command-line tool for direct file, directory and UTF-8 text transfers on a local network. The source includes a terminal progress view and an optional phone browser mode. No relay or account is required.
 
-**Release status**  The complete Rust application has not compiled or passed end-to-end tests in this workspace. Windows Application Control blocked dependency build programs. Use disposable test files until the checks in [TASK.md](TASK.md) pass and the findings in [SECURITY.md](SECURITY.md) are resolved.
+**Release status**  Release candidate; not approved for production. The verification record for commit `c2e9456` reports a successful Linux release build, 18 Rust tests, five JavaScript tests and a byte-identical CLI loopback transfer. The current source (`4461fac`) includes later TLS-provider changes that still require full validation. Native Windows checks remain blocked by Application Control. See [TASK.md](TASK.md) for results by revision and the remaining gates, and [SECURITY.md](SECURITY.md) before transferring sensitive data.
 
 ## First transfer
 
