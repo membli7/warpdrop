@@ -381,6 +381,9 @@ impl Receiver {
             let _guard = security.writing()?;
             security.manifest(&manifest)?;
             manifest.validate()?;
+            if let Ok(meta) = out.symlink_metadata() {
+                regular(&meta).map_err(|e| security.trip(format!("unsafe destination: {e}")))?;
+            }
             private_dir(&out, true)?;
             let root = out.canonicalize()?;
             #[cfg(unix)]
@@ -400,6 +403,16 @@ impl Receiver {
                 }
             }
             let resume = state.try_exists()?;
+            // An existing directory can contain a symlink further down the manifest.
+            // Check every path before reporting conflicts or modifying a checkpoint.
+            let mut conflict = false;
+            for e in &manifest.files {
+                let dst = checked(&root, &e.rel_path).map_err(|err| {
+                    security.trip(format!("unsafe destination {:?}: {err}", e.rel_path))
+                })?;
+                conflict |= !resume && dst.try_exists()?;
+            }
+            ensure!(!conflict, "destination already exists");
             if resume {
                 let meta = state.symlink_metadata()?;
                 ensure!(meta.is_file(), "invalid state file");
@@ -414,15 +427,6 @@ impl Receiver {
                 security.track(&state);
                 security.track(&staging);
             } else {
-                for e in &manifest.files {
-                    ensure!(
-                        !checked(&root, &e.rel_path)
-                            .map_err(|err| security
-                                .trip(format!("unsafe destination {:?}: {err}", e.rel_path)))?
-                            .try_exists()?,
-                        "destination already exists"
-                    );
-                }
                 private_dir(&staging, false)?;
                 security.track(&state);
                 security.track(&staging);
@@ -644,3 +648,55 @@ fn save(path: &Path, digest: &Digest, bits: &[u8], security: &Controller) -> Res
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod manifest_safety {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsafe_manifest_names_trip_immediately() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("sample");
+        fs::write(&file, b"data")?;
+        let source = Source::build(file, 4).await?;
+        for name in [
+            "../outside.txt",
+            r"..\outside.txt",
+            "/outside.txt",
+            r"C:\outside.txt",
+            r"\\server\share\outside.txt",
+        ] {
+            let mut manifest = (*source.manifest).clone();
+            manifest.files[0].rel_path = name.into();
+            let security = FailsafeController::ephemeral();
+            assert!(sanitize(name).is_err(), "{name}");
+            assert!(security.manifest(&manifest).is_err(), "{name}");
+            assert!(security.reason().unwrap().starts_with("unsafe rel_path"));
+            assert!(security.live().is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nested_symlink_trips_before_destination_conflict() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("folder");
+        let out = tmp.path().join("out");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir(&src)?;
+        fs::write(src.join("item"), b"new")?;
+        fs::write(&outside, b"original")?;
+        fs::create_dir_all(out.join("folder"))?;
+        std::os::unix::fs::symlink(&outside, out.join("folder/item"))?;
+        let manifest = Source::build(src, 4).await?.manifest;
+        let security = FailsafeController::ephemeral();
+        let result = Receiver::open_protected(out.clone(), manifest, security.clone()).await;
+        assert!(result.is_err());
+        assert!(security.live().is_err());
+        assert!(security.reason().unwrap().starts_with("unsafe destination"));
+        assert_eq!(fs::read(outside)?, b"original");
+        assert_eq!(fs::read_dir(out)?.count(), 1);
+        Ok(())
+    }
+}

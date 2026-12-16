@@ -283,6 +283,23 @@ pub async fn discover() -> Result<SocketAddr> {
         .context("no sender found, specify --addr IP:PORT")
 }
 
+// DATA carries a four-byte chunk index and a one-byte compression flag.
+// Its caller supplies the chunk size. Control limits cover the entire payload.
+fn decode_header(header: [u8; 5], kind: u8, limit: usize) -> Result<usize> {
+    if header[0] == ERROR {
+        bail!("peer reported a transfer error")
+    }
+    ensure!(header[0] == kind, "unexpected message {}", header[0]);
+    let payload_len = u32::from_be_bytes(header[1..].try_into()?) as usize;
+    let body_len = if kind == DATA {
+        payload_len.checked_sub(5).context("short data frame")?
+    } else {
+        payload_len
+    };
+    ensure!(body_len <= limit, "oversize frame");
+    Ok(payload_len)
+}
+
 struct Wire(SendStream, RecvStream);
 impl Wire {
     async fn send(&mut self, kind: u8, body: &[u8]) -> Result<()> {
@@ -300,12 +317,7 @@ impl Wire {
             Err(quinn::ReadExactError::FinishedEarly(0)) if kind == DATA => return Ok(vec![]),
             other => other?,
         };
-        if h[0] == ERROR {
-            bail!("peer reported a transfer error")
-        }
-        ensure!(h[0] == kind, "unexpected message {}", h[0]);
-        let n = u32::from_be_bytes(h[1..].try_into()?) as usize;
-        ensure!(n <= limit && (kind != DATA || n >= 5), "oversize frame");
+        let n = decode_header(h, kind, limit)?;
         let mut data = vec![0; n];
         if n > 0 {
             self.1.read_exact(&mut data).await?;
@@ -621,7 +633,7 @@ async fn receive_data(
 ) -> Result<()> {
     let _active = Active::new(&p);
     loop {
-        let data = timeout(Duration::from_secs(90), wire.recv(DATA, m.chunk_size + 5)).await??;
+        let data = timeout(Duration::from_secs(90), wire.recv(DATA, m.chunk_size)).await??;
         if data.is_empty() {
             wire.0.finish()?;
             break;
@@ -646,4 +658,25 @@ async fn receive_data(
         wire.send(ACK, &ack).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_oversize_data_before_payload_allocation() {
+        for chunk_size in [1, 4096, crate::chunker::MAX_CHUNK] {
+            let decode = |len: u32| {
+                let [a, b, c, d] = len.to_be_bytes();
+                decode_header([DATA, a, b, c, d], DATA, chunk_size)
+            };
+            let size = chunk_size as u32;
+            assert!(decode(4).is_err());
+            assert_eq!(decode(size + 5).unwrap(), chunk_size + 5);
+            for len in [size + 6, size + 64 * 1024 + 1, u32::MAX] {
+                assert_eq!(decode(len).unwrap_err().to_string(), "oversize frame");
+            }
+        }
+    }
 }
