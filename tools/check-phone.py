@@ -12,8 +12,10 @@ import threading
 from pathlib import Path
 
 parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-parser.add_argument("--gateway-only", action="store_true",
-                    help="use a synthetic inbox and skip the Rust HTTPS server")
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--binary", type=Path, help="Linux Warpdrop executable for pinned HTTPS")
+mode.add_argument("--gateway-only", action="store_true",
+                  help="use a synthetic inbox and skip the Rust HTTPS server")
 args = parser.parse_args()
 if not __debug__:
     parser.error("checks require Python assertions, remove -O or PYTHONOPTIMIZE")
@@ -30,7 +32,7 @@ protected = phone.ProtectedSample(data)
 def local_backend():
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, phone.name).write_bytes(data)
-        binary = tools.parent / "target/linux-x86_64/warpdrop"
+        binary = args.binary.resolve() if args.binary else tools.parent / "target/linux-x86_64/warpdrop"
         if not binary.is_file():
             parser.error(f"missing Warpdrop executable at {binary}. Build and install it for the HTTPS test.")
         env = dict(os.environ, WARPDROP_DOWNLOADS=tmp)

@@ -67,7 +67,7 @@ Direct web mode still presents a self-signed LAN certificate. For the temporary 
 
 The gateway shares only a generated Warpdrop-test.txt and accepts the same bytes back under a fixed filename. It closes after a match or session expiry. A successful return verifies the file in Windows Downloads/Warpdrop. No root certificates, firewall rules or browser exceptions are needed for this route.
 
-For a local encrypted round trip without publishing a tunnel, place the Linux release at target/linux-x86_64/warpdrop and run `python3 -B tools/check-phone.py` in Ubuntu with Python cryptography and Node 22. It uses a temporary Downloads folder.
+For a local encrypted round trip without publishing a tunnel, run `python3 -B tools/check-phone.py --binary target/release/warpdrop` after the Linux release build in Ubuntu with Python cryptography and Node 22. It uses a temporary Downloads folder.
 
 ## Session protection
 
@@ -82,6 +82,6 @@ The byte cap covers the offered content and cumulative transfer data including r
 - IPv4 discovery uses random mDNS instance names. No password hash is advertised.
 - Paths use UTF-8 and portable components. The transfer tree rejects symlinks, Windows reparse points, special files, reserved device names and duplicate lowercase paths. Use trusted parent directories. Unix rwx bits or Windows read-only status are preserved where supported. Timestamps, ACLs and ownership are omitted.
 - Default chunks are 1 MiB. The maximum is 16 MiB. Up to 32 streams are supported. A manifest may describe up to 100,000 entries and 250,000 chunks. Its encoded size must fit within the chunk size plus 64 KiB. If the manifest is too large, increase `--chunk-size` or split the transfer. Before decoding the manifest, the receiver limits its frame to 16 MiB plus 64 KiB.
-- For the complete Linux run, install cargo-audit, Node and Python 3.11 or newer alongside Rust and run `bash tests/verify-linux.sh`. It uses temporary synthetic data, opens local listeners and takes at least 90 seconds for the consent timeout. Set `WARPDROP_TEST_MDNS=1` to include same-host discovery. Results go to `target/verification`.
+- For the complete Linux run, install cargo-audit, Node 22+ and Python 3.11+ with cryptography alongside Rust and run `bash tests/verify-linux.sh`. It uses temporary synthetic data, opens local listeners and takes at least 90 seconds for the consent timeout. Set `WARPDROP_TEST_MDNS=1` to include same-host discovery. Results go to `target/verification`.
 - Run `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked --no-fail-fast` and `cargo build --locked --release`.
 - Run `node tests/web-ui.test.mjs` for the standalone UI tests. The optional `node tests/web-preview.mjs` preview binds to loopback for five minutes with sample metadata only. It does not test HTTPS or actual transfers.
