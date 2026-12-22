@@ -12,7 +12,7 @@ use std::{
     fs,
     future::Future,
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -413,33 +413,66 @@ impl FailsafeController {
                 }
             };
             bound.push(port);
-            let c = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    let accepted =
-                        tokio::select! {biased;_=c.stop.cancelled()=>break,r=listener.accept()=>r};
-                    let Ok((mut socket, peer)) = accepted else {
-                        break;
-                    };
-                    c.incident(peer.ip(), true, &format!("TCP {port}"));
-                    let Ok(slot) = c.slots.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let stop = c.stop.clone();
-                    let response=format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{}",c.bait("/.env"));
-                    tokio::spawn(async move {
-                        let _permit = slot;
-                        tokio::select! {_=stop.cancelled()=>{},_=async{
-                            for b in response.bytes(){
-                                if socket.write_u8(b).await.is_err(){break;}
-                                sleep(Duration::from_millis(500)).await;
-                            }
-                        }=>{}}
-                    });
-                }
-            });
+            drop(self.spawn_decoy(listener, port));
         }
         Ok(bound)
+    }
+
+    /// Bind an ephemeral loopback listener and return a handle to its accept loop.
+    /// Joining the handle after cancellation confirms the listener has closed.
+    pub async fn loopback_decoy(
+        self: &Arc<Self>,
+        host: IpAddr,
+    ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+        ensure!(self.traps, "decoys disabled");
+        ensure!(host.is_loopback(), "expected loopback address");
+        let listener = TcpListener::bind((host, 0)).await?;
+        let addr = listener.local_addr()?;
+        ensure!(addr.port() > 1024, "invalid decoy port");
+        Ok((addr, self.spawn_decoy(listener, addr.port())))
+    }
+
+    fn spawn_decoy(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        port: u16,
+    ) -> tokio::task::JoinHandle<()> {
+        let c = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = c.stop.cancelled() => break,
+                    r = listener.accept() => r,
+                };
+                let Ok((mut socket, peer)) = accepted else {
+                    break;
+                };
+                c.incident(peer.ip(), true, &format!("TCP {port}"));
+                let Ok(slot) = c.slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let stop = c.stop.clone();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n{}",
+                    c.bait("/.env")
+                );
+                tokio::spawn(async move {
+                    let _permit = slot;
+                    tokio::select! {
+                        _ = stop.cancelled() => {},
+                        _ = async {
+                            for b in response.bytes() {
+                                if socket.write_u8(b).await.is_err() {
+                                    break;
+                                }
+                                sleep(Duration::from_millis(500)).await;
+                            }
+                        } => {}
+                    }
+                });
+            }
+        })
     }
 }
 fn readonly(path: &Path) -> Result<()> {
@@ -473,6 +506,17 @@ fn readonly(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::crypto::Role;
+    #[tokio::test]
+    async fn ephemeral_decoys_require_enabled_loopback() {
+        let disabled = FailsafeController::ephemeral();
+        let local = Ipv4Addr::LOCALHOST.into();
+        assert!(disabled.loopback_decoy(local).await.is_err());
+        let enabled = FailsafeController::build(100, None, true);
+        let other = Ipv4Addr::new(192, 0, 2, 1).into();
+        let err = enabled.loopback_decoy(other).await.unwrap_err();
+        assert_eq!(err.to_string(), "expected loopback address");
+    }
+
     #[test]
     fn blocks_expire_and_audit_detects_edits() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -1,9 +1,6 @@
 use anyhow::{Context, Result};
 use std::{fs, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
-use tokio::{
-    net::{TcpListener, TcpSocket},
-    time::timeout,
-};
+use tokio::time::timeout;
 use warpdrop::{
     chunker::Source,
     security::{verify_audit, FailsafeController},
@@ -15,8 +12,9 @@ const SIZE: usize = 20_000_000;
 const CAP: usize = 64;
 const CONNECTIONS: usize = 100;
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
-// Decoy probes block their source IP. Keep the legitimate receiver on 127.0.0.1.
-const PROBE: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+
+#[path = "common/probe.rs"]
+mod probe;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn saturated_decoys_preserve_quic_and_audit_integrity() -> Result<()> {
@@ -38,23 +36,14 @@ async fn transfer_under_load() -> Result<()> {
     let source = Arc::new(Source::build(file, 256 << 10).await?);
     let controller = FailsafeController::new(SIZE as u64, &log, true)?;
 
-    // Reserve distinct loopback ports for the two listeners sharing the cap.
-    let a = TcpListener::bind((LOCAL, 0)).await?;
-    let b = TcpListener::bind((LOCAL, 0)).await?;
-    let ports = [a.local_addr()?.port(), b.local_addr()?.port()];
-    drop((a, b));
-    assert_eq!(controller.decoys(&ports, true).await?, ports);
-
+    let (a, first) = controller.loopback_decoy(probe::HOST).await?;
+    let (b, second) = controller.loopback_decoy(probe::HOST).await?;
+    assert_ne!(a, b);
+    let listeners = [a, b];
     let job = async {
         let mut sockets = Vec::with_capacity(CONNECTIONS);
         for i in 0..CONNECTIONS {
-            let socket = TcpSocket::new_v4()?;
-            socket.bind((PROBE, 0).into())?;
-            sockets.push(
-                socket
-                    .connect((LOCAL, ports[i % ports.len()]).into())
-                    .await?,
-            );
+            sockets.push(probe::connect(listeners[i % listeners.len()]).await?);
         }
         // Peek without consuming any response. The two accept loops may
         // interleave, so classify every connection rather than relying on order.
@@ -70,7 +59,7 @@ async fn transfer_under_load() -> Result<()> {
         }
         assert_eq!((idle, rejected), (CAP, CONNECTIONS - CAP));
         assert_eq!(controller.active_tarpits(), CAP);
-        assert!(controller.blocked(PROBE.into()));
+        assert!(controller.blocked(probe::SOURCE));
         assert!(!controller.blocked(LOCAL.into()));
 
         let ep = listen(0)?;
@@ -95,6 +84,7 @@ async fn transfer_under_load() -> Result<()> {
         Ok(())
     };
     controller.supervise(job).await?;
+    tokio::try_join!(first, second)?;
     assert!(controller.reason().is_none());
     let copy = fs::read(out.join("payload.bin"))?;
     assert_eq!(copy.len(), SIZE);

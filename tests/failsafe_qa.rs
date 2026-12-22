@@ -1,9 +1,6 @@
 use anyhow::{Context, Result};
 use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
-use tokio::{
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
+use tokio::{net::TcpStream, time::timeout};
 use warpdrop::{
     chunker::Source,
     crypto::{Pake, Role},
@@ -60,8 +57,7 @@ async fn exercise(trigger: Trigger) -> Result<()> {
     let limit = if trigger == Trigger::Mismatch { 100 } else { 8 };
     let c = FailsafeController::new(limit, &log, true)?;
     let local = Ipv4Addr::LOCALHOST;
-    let addr = TcpListener::bind((local, 0)).await?.local_addr()?;
-    assert_eq!(c.decoys(&[addr.port()], true).await?, [addr.port()]);
+    let (addr, listener) = c.loopback_decoy(local.into()).await?;
     let ep = listen(0)?;
     let receiver = c.supervise(receive(
         (local, ep.local_addr()?.port()).into(),
@@ -156,12 +152,13 @@ async fn exercise(trigger: Trigger) -> Result<()> {
     );
     assert!(c.cleared());
     assert!(c.charge(0).is_err());
-    timeout(Duration::from_millis(500), async {
-        while TcpStream::connect(addr).await.is_ok() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    timeout(Duration::from_millis(500), listener).await??;
+    // Windows may retry a refused connection long after the listener closed.
+    let refused = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await?;
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     verify_audit(&log)?;
     let events = fs::read_to_string(log)?
         .lines()

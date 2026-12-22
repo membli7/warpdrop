@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use std::{
     fs,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::AsyncReadExt,
-    net::{TcpListener, TcpSocket, TcpStream},
+    net::{TcpListener, TcpStream},
     process::Command,
     time::timeout,
 };
@@ -19,6 +19,9 @@ use warpdrop::{
     security::{verify_audit, FailsafeController},
     transport::{listen, protected_report, receive, report, send, Offer},
 };
+#[path = "common/probe.rs"]
+mod probe;
+
 const CODE: &str = "4-cobalt-anvil";
 async fn port() -> Result<u16> {
     Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -32,22 +35,17 @@ async fn tarpit_cap_does_not_starve_quic() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let log = tmp.path().join("log");
     let c = FailsafeController::new(1024, &log, true)?;
-    let p = port().await?;
-    assert_eq!(c.decoys(&[p], true).await?, [p]);
-    let addr = SocketAddr::from(([127, 0, 0, 1], p));
+    let (addr, listener) = c.loopback_decoy(probe::HOST).await?;
     let mut sockets = Vec::new();
-    let attacker = Ipv4Addr::new(127, 0, 0, 2);
     let mut started = None;
     let job = async {
         for _ in 0..70 {
-            let socket = TcpSocket::new_v4()?;
-            socket.bind((attacker, 0).into())?;
-            sockets.push(socket.connect(addr).await?);
+            sockets.push(probe::connect(addr).await?);
         }
         assert_eq!(sockets[0].read_u8().await?, b'H');
         assert_eq!(sockets.last_mut().unwrap().read(&mut [0; 1]).await?, 0);
         assert_eq!(c.active_tarpits(), 64);
-        assert!(c.blocked(attacker.into()));
+        assert!(c.blocked(probe::SOURCE));
         let ep = listen(0)?;
         let peer = ([127, 0, 0, 1], ep.local_addr()?.port()).into();
         let (tx, rx) = tokio::join!(
@@ -67,16 +65,23 @@ async fn tarpit_cap_does_not_starve_quic() -> Result<()> {
         Err::<(), _>(c.trip("shutdown test"))
     };
     let result = timeout(Duration::from_secs(15), c.supervise(job)).await?;
-    assert!(result.is_err());
+    assert!(result.unwrap_err().to_string().contains("shutdown test"));
     assert_eq!(c.reason(), Some("shutdown test"));
     let deadline = started.unwrap() + Duration::from_millis(100);
+    tokio::time::timeout_at(deadline, listener).await??;
     tokio::time::timeout_at(deadline, async {
-        while c.active_tarpits() != 0 || TcpStream::connect(addr).await.is_ok() {
+        while c.active_tarpits() != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await?;
     assert!(tokio::time::Instant::now() <= deadline);
+    // Windows may retry a refused connection long after the listener closed.
+    let refused = timeout(Duration::from_secs(5), TcpStream::connect(addr)).await?;
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     verify_audit(&log)?;
     assert_eq!(fs::read_to_string(log)?.lines().count(), 72);
     Ok(())
