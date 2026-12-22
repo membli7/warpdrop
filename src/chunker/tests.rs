@@ -24,6 +24,25 @@ fn reject_unsafe_paths() {
 }
 
 #[tokio::test]
+async fn audited_offer_rejects_log_and_alias_before_sharing() -> Result<()> {
+    let tmp = tempdir()?;
+    let log = tmp.path().join("warpdrop-audit.jsonl");
+    let c = FailsafeController::new(1024, &log, false)?;
+    let share = tmp.path().join("share");
+    fs::create_dir(&share)?;
+    fs::write(share.join("file"), b"safe")?;
+    Source::build_for_send(share.clone(), 32, &c).await?;
+    fs::hard_link(&log, share.join("alias"))?;
+    for path in [log, share, tmp.path().to_owned()] {
+        let Err(err) = Source::build_for_send(path, 32, &c).await else {
+            panic!("source included the active audit log");
+        };
+        assert!(err.to_string().contains("active audit log"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn nested_roundtrip() {
     let tmp = tempdir().unwrap();
     let src = tmp.path().join("folder");

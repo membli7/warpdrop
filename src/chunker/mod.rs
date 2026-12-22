@@ -223,6 +223,19 @@ pub struct Source {
 }
 impl Source {
     pub async fn build(path: PathBuf, chunk_size: usize) -> Result<Self> {
+        Self::build_inner(path, chunk_size, None).await
+    }
+
+    /// Exclude the active audit file, including aliases, before hashing an offer.
+    pub async fn build_for_send(
+        path: PathBuf,
+        chunk_size: usize,
+        security: &FailsafeController,
+    ) -> Result<Self> {
+        Self::build_inner(path, chunk_size, security.audit_handle()?).await
+    }
+
+    async fn build_inner(path: PathBuf, chunk_size: usize, audit: Option<File>) -> Result<Self> {
         spawn_blocking(move || {
             ensure!((1..=MAX_CHUNK).contains(&chunk_size), "invalid chunk size");
             regular(&path.symlink_metadata()?)?;
@@ -262,6 +275,12 @@ impl Source {
                 };
                 if !entry.directory {
                     let mut file = guarded::open(&path, false, false)?;
+                    if let Some(log) = &audit {
+                        ensure!(
+                            !guarded::same_file(&file, log)?,
+                            "active audit log in source, choose --audit-log outside the share"
+                        );
+                    }
                     let meta = file.metadata()?;
                     let mut h = blake3::Hasher::new();
                     while entry.size < meta.len() {

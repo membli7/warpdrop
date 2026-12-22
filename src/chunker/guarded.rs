@@ -152,6 +152,12 @@ fn identity(file: &File) -> Result<FileId> {
     })
 }
 
+pub(super) fn same_file(a: &File, b: &File) -> Result<bool> {
+    let a = identity(a)?;
+    let b = identity(b)?;
+    Ok(a.volume == b.volume && a.index == b.index)
+}
+
 pub(super) fn single_link(file: &File) -> Result<()> {
     ensure!(identity(file)?.links == 1, "hard-linked file");
     Ok(())

@@ -64,7 +64,8 @@ async fn run(command: Command, quiet: bool, c: Controller) -> Result<()> {
             security,
         } => {
             eprintln!("Hashing files...");
-            let src = Arc::new(Source::build(path, chunk_size).await.map_err(|err| {
+            let source = Source::build_for_send(path, chunk_size, &c).await;
+            let src = Arc::new(source.map_err(|err| {
                 if err.is::<warpdrop::chunker::TooManyFiles>() {
                     c.trip(err.to_string())
                 } else {

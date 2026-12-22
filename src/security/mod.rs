@@ -183,6 +183,15 @@ impl FailsafeController {
             .get(&ip)
             .is_some_and(|b| b.expires > Instant::now() && b.failures >= 3)
     }
+    pub(crate) fn audit_handle(&self) -> Result<Option<fs::File>> {
+        self.audit
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(audit::Audit::file_handle)
+            .transpose()
+    }
+
     pub(crate) fn audited(&self) -> bool {
         self.audit.lock().unwrap().is_some()
     }

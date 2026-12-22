@@ -90,6 +90,10 @@ impl Audit {
         file.unlock()?;
         Ok(Self { file, tail })
     }
+    pub(super) fn file_handle(&self) -> Result<File> {
+        Ok(self.file.try_clone()?)
+    }
+
     pub fn append(
         &mut self,
         session: &str,
