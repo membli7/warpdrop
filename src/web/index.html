@@ -33,6 +33,7 @@ function download(path){
  form.append(field);document.body.append(form);
  try{form.submit()}finally{form.remove()}
 }
+const uploads=new AbortController();
 let acceptingUploads=false;
 async function load(){
  const res=await fetch('/files',{headers});if(!res.ok)throw Error();
@@ -57,16 +58,20 @@ async function upload(files){
   status.textContent='Sending '+(index+1)+' of '+queue.length+': '+file.name;
   try{
    if(file.size>33554432)throw Error('Choose a file of 32 MiB or less.');
-   const res=await fetch('/upload?name='+encodeURIComponent(file.name),{headers,method:'POST',body:file});
+   const res=await fetch('/upload?name='+encodeURIComponent(file.name),{headers,method:'POST',body:file,signal:uploads.signal});
+   if(!acceptingUploads)return;
    if(res.status===401||res.status===403){
     acceptingUploads=false;
     $('picker').disabled=true;
-    throw Error('Ask the sender for a fresh link.');
+    uploads.abort();
+    status.textContent='Uploads stopped. Ask the sender for a fresh link.';
+    return;
    }
    if(res.status===429)throw Error('The sender is busy. Try again shortly.');
    if(!res.ok)throw Error('Check the session with the sender and retry.');
    status.textContent='Sent '+(index+1)+' of '+queue.length+': '+file.name;
   }catch(error){
+   if(!acceptingUploads)return;
    const detail=error instanceof TypeError?'Check your connection and select the file again.':error.message;
    status.textContent='Could not send '+file.name+'. '+detail+' Completed '+index+' of '+queue.length+'.';
    break;

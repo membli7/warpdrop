@@ -22,10 +22,13 @@ async function render(files,ok=true,uploadStatus=201){
   const fetch=async(url,options)=>{
     assert.equal(options.headers.Authorization,"Bearer fixture");
     requests.push({url,method:options?.method??'GET'});
-    if(options?.method==='POST')return {ok:uploadStatus===201,status:uploadStatus};
+    if(options?.method==='POST'){
+      const status=typeof uploadStatus==='function'?await uploadStatus(url,options):uploadStatus;
+      return {ok:status===201,status};
+    }
     return {ok,json:async()=>files};
   };
-  runInNewContext(code,{document,fetch,location:{hash:'#fixture'},history:{replaceState(a,b,url){assert.equal(url,'/')}}},{timeout:1000});
+  runInNewContext(code,{document,fetch,AbortController,location:{hash:'#fixture'},history:{replaceState(a,b,url){assert.equal(url,'/')}}},{timeout:1000});
   await new Promise(resolve=>setImmediate(resolve));
   return {nodes,requests,forms};
 }
@@ -98,3 +101,26 @@ test('A busy sender permits a later retry',async()=>{
   await nodes.picker.onchange({target});
   assert.deepEqual(requests.map(r=>r.method),['GET','POST','POST']);
 });
+
+for(const denial of [401,403]){
+  test('A '+denial+' stops an overlapping queue even if a success arrives late',async()=>{
+    let release,signal;
+    const pending=new Promise(resolve=>{release=resolve});
+    const {nodes,requests}=await render([],true,(url,options)=>{
+      if(url.endsWith('slow')){
+        signal=options.signal;
+        return pending;
+      }
+      return denial;
+    });
+    const submit=(...names)=>nodes.picker.onchange({target:{files:names.map(name=>({name,size:1}))}});
+    const prior=submit('slow','queued');
+    await submit('denied');
+    release(201);
+    await prior;
+    assert.deepEqual(requests.map(r=>r.url),['/files','/upload?name=slow','/upload?name=denied']);
+    assert.equal(signal.aborted,true);
+    assert.equal(nodes.picker.disabled,true);
+    assert.match(nodes.status.textContent,/fresh link/);
+  });
+}
