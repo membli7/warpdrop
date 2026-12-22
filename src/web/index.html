@@ -58,7 +58,7 @@ async function upload(files){
   try{
    if(file.size>33554432)throw Error('Choose a file of 32 MiB or less.');
    const res=await fetch('/upload?name='+encodeURIComponent(file.name),{headers,method:'POST',body:file});
-   if(res.status===401){
+   if(res.status===401||res.status===403){
     acceptingUploads=false;
     $('picker').disabled=true;
     throw Error('Ask the sender for a fresh link.');

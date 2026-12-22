@@ -78,3 +78,23 @@ test('An expired upload stops the queue and disables subsequent submissions',asy
   assert.match(nodes.status.textContent,/fresh link/);
   assert.deepEqual(requests.map(r=>r.method),['GET','POST']);
 });
+
+test('A forbidden upload closes both picker and drop submissions',async()=>{
+  const {nodes,requests}=await render([],true,403);
+  const files=[{name:'first',size:1},{name:'second',size:1}];
+  await nodes.picker.onchange({target:{files}});
+  assert.equal(nodes.picker.disabled,true);
+  await nodes.drop.ondrop({preventDefault(){},dataTransfer:{files}});
+  await nodes.picker.onchange({target:{files}});
+  assert.match(nodes.status.textContent,/fresh link/);
+  assert.deepEqual(requests.map(r=>r.method),['GET','POST']);
+});
+
+test('A busy sender permits a later retry',async()=>{
+  const {nodes,requests}=await render([],true,429);
+  const target={files:[{name:'file',size:1}]};
+  await nodes.picker.onchange({target});
+  assert.equal(nodes.picker.disabled,false);
+  await nodes.picker.onchange({target});
+  assert.deepEqual(requests.map(r=>r.method),['GET','POST','POST']);
+});
