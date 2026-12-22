@@ -14,21 +14,22 @@ class Element {
   set innerHTML(value){throw Error('Unsafe markup insertion')}
 }
 
-async function render(files,ok=true,uploadStatus=201){
+const fixture='ab'.repeat(32);
+async function render(files,ok=true,uploadStatus=201,hash='#'+fixture){
   const nodes=Object.fromEntries(Array.from(html.matchAll(/id="(\w+)"/g),m=>[m[1],new Element()]));
   const requests=[];
   const forms=[];
   const document={body:{append(form){forms.push(form);form.submit=()=>{};form.remove=()=>{}}},getElementById:id=>nodes[id],createElement:()=>new Element()};
   const fetch=async(url,options)=>{
-    assert.equal(options.headers.Authorization,"Bearer fixture");
     requests.push({url,method:options?.method??'GET'});
+    assert.equal(options.headers.Authorization,'Bearer '+fixture);
     if(options?.method==='POST'){
       const status=typeof uploadStatus==='function'?await uploadStatus(url,options):uploadStatus;
       return {ok:status===201,status};
     }
     return {ok,json:async()=>files};
   };
-  runInNewContext(code,{document,fetch,AbortController,location:{hash:'#fixture'},history:{replaceState(a,b,url){assert.equal(url,'/')}}},{timeout:1000});
+  runInNewContext(code,{document,fetch,AbortController,location:{hash},history:{replaceState(a,b,url){assert.equal(url,'/')}}},{timeout:1000});
   await new Promise(resolve=>setImmediate(resolve));
   return {nodes,requests,forms};
 }
@@ -46,7 +47,7 @@ test('Untrusted names are plain text and folder indexes are preserved',async()=>
   for(const form of forms){
     assert.equal(form.method,'POST');
     assert.equal(form.children[0].name,'token');
-    assert.equal(form.children[0].value,'fixture');
+    assert.equal(form.children[0].value,fixture);
   }
 });
 test('Single item hides archive and invalid sessions fail closed',async()=>{
@@ -124,3 +125,13 @@ for(const denial of [401,403]){
     assert.match(nodes.status.textContent,/fresh link/);
   });
 }
+
+test('Reloads and malformed QR fragments do not spend credential attempts',async()=>{
+  for(const hash of ['','#','#short','#'+fixture.slice(1),'#'+fixture+'0','#'+'g'.repeat(64)]){
+    const {nodes,requests}=await render([],true,201,hash);
+    await nodes.picker.onchange({target:{files:[{name:'sample',size:1}]}});
+    assert.deepEqual(requests,[]);
+    assert.match(nodes.count.textContent,/fresh link/);
+    assert.equal(nodes.picker.disabled,true);
+  }
+});

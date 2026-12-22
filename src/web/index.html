@@ -36,6 +36,9 @@ function download(path){
 const uploads=new AbortController();
 let acceptingUploads=false;
 async function load(){
+ $('picker').disabled=true;
+ // A reload loses the fragment. Never count it as a failed login.
+ if(!/^[0-9a-f]{64}$/.test(token))throw Error();
  const res=await fetch('/files',{headers});if(!res.ok)throw Error();
  const files=await res.json(),n=files.filter(f=>!f.dir).length;
  $('count').textContent=n+' file'+(n===1?'':'s');
