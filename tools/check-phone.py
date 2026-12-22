@@ -59,7 +59,13 @@ with local_backend() as inbox, phone.LimitedServer(
                    "sample": data.decode(), "keys": protected.keys.hex()}
         subprocess.run(["node", tools / "check-phone.mjs"], input=json.dumps(fixture),
                        text=True, timeout=20, check=True)
-        item, = inbox.iterdir()
+        # The running server keeps one canary until shutdown.
+        canary, = inbox.glob(".warpdrop-canary-*.txt")
+        assert re.fullmatch(r"\.warpdrop-canary-[0-9a-f]{32}\.txt", canary.name)
+        assert not canary.is_symlink() and canary.is_file()
+        item, = (p for p in inbox.iterdir() if p != canary)
+        assert re.fullmatch(r"[0-9a-f]{16}-" + re.escape(phone.name), item.name)
+        assert not item.is_symlink() and item.is_file()
         assert phone.received.is_set() and item.read_bytes() == data
         assert server.events == {"decoys": 3, "denied": 6}
         assert not phone.ProtectedSample(data).accept(protected.packet, phone.store_sample)
