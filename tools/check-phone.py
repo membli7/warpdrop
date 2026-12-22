@@ -1,4 +1,5 @@
 """Local interoperability check. Never starts a tunnel or writes to Downloads."""
+import argparse
 import http.client
 import json
 import importlib.util
@@ -9,6 +10,13 @@ from contextlib import contextmanager
 import subprocess
 import threading
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+parser.add_argument("--gateway-only", action="store_true",
+                    help="use a synthetic inbox and skip the Rust HTTPS server")
+args = parser.parse_args()
+if not __debug__:
+    parser.error("checks require Python assertions, remove -O or PYTHONOPTIMIZE")
 
 tools = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("phone", tools / "phone-test.py")
@@ -23,6 +31,8 @@ def local_backend():
     with tempfile.TemporaryDirectory() as tmp:
         Path(tmp, phone.name).write_bytes(data)
         binary = tools.parent / "target/linux-x86_64/warpdrop"
+        if not binary.is_file():
+            parser.error(f"missing Warpdrop executable at {binary}. Build and install it for the HTTPS test.")
         env = dict(os.environ, WARPDROP_DOWNLOADS=tmp)
         proc = subprocess.Popen([binary, "send", phone.name, "--web", "--web-loopback",
                                  "--web-seconds", "40", "--allow-web-output"],
@@ -38,13 +48,31 @@ def local_backend():
             phone.auth = {"Authorization": "Bearer " + token}
             phone.digest = re.search(r"SHA-256: ([a-f0-9]{64})", info)[1]
             assert phone.origin("POST", "/file/0", ("token="+token).encode())[2] == data
-            yield Path(tmp, "Warpdrop")
+            yield Path(tmp, "Warpdrop"), phone.store_sample
         finally:
             phone.stop(proc)
 
 
-with local_backend() as inbox, phone.LimitedServer(
-        ("127.0.0.1", 0), protected, phone.store_sample) as server:
+@contextmanager
+def synthetic_backend():
+    """Exercise the browser and gateway without launching any Warpdrop process."""
+    with tempfile.TemporaryDirectory() as tmp:
+        inbox = Path(tmp)
+        canary = inbox / (".warpdrop-canary-" + "a" * 32 + ".txt")
+        canary.write_text("c" * 64, encoding="ascii")
+
+        def store(plain):
+            with (inbox / ("b" * 16 + "-" + phone.name)).open("xb") as item:
+                item.write(plain)
+            phone.received.set()
+
+        yield inbox, store
+        assert canary.read_bytes() == b"c" * 64
+
+
+backend = synthetic_backend if args.gateway_only else local_backend
+with backend() as (inbox, store), phone.LimitedServer(
+        ("127.0.0.1", 0), protected, store) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         for route, status in [("/.env", 404), ("/.git/config", 404),
@@ -68,7 +96,11 @@ with local_backend() as inbox, phone.LimitedServer(
         assert not item.is_symlink() and item.is_file()
         assert phone.received.is_set() and item.read_bytes() == data
         assert server.events == {"decoys": 3, "denied": 6}
-        assert not phone.ProtectedSample(data).accept(protected.packet, phone.store_sample)
-        print("PASS private decoy counters, credential checks, single matching delivery through pinned Warpdrop HTTPS")
+        assert not phone.ProtectedSample(data).accept(protected.packet, store)
     finally:
         server.shutdown()
+
+if args.gateway_only:
+    print("PASS loopback gateway and synthetic inbox only. Rust HTTPS and device checks skipped.")
+else:
+    print("PASS private decoy counters, credential checks, single matching delivery through pinned Warpdrop HTTPS")

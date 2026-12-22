@@ -1,8 +1,8 @@
 # Warpdrop release checklist
 
-## 1.0.0-rc.1 — status on 2026-12-16
+## 1.0.0-rc.1 — checklist updated 22 December 2026
 
-## Verified in Linux
+## Archived Linux verification on WSL2
 
 See [VERIFICATION.md](VERIFICATION.md) for the tested inputs, raw logs and remaining limitations. Linux here means x86-64 Ubuntu under WSL2. The earlier Windows failures below apply to the earlier source. No Windows security settings were changed.
 
@@ -14,6 +14,8 @@ See [VERIFICATION.md](VERIFICATION.md) for the tested inputs, raw logs and remai
 
 ## Remaining release gates
 
+- [ ] Re-run the complete Linux suite and dependency audit on the release candidate commit. Save its input hashes and logs separately from the 16 December archive.
+- [ ] Test the matching candidate executable with `python3 -B tools/check-phone.py`. The gateway-only check uses synthetic storage and cannot satisfy this gate.
 - [ ] Test native Windows and macOS on permitted hosts. Exercise permissions, hard links, locking support and terminal behavior.
 - [ ] Use two physical machines on a LAN for discovery and transfers, including ambiguous senders and interruptions.
 - [x] Confirm an Android round trip with synthetic bytes on the previous LAN test. The certificate warning was bypassed.

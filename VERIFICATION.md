@@ -1,8 +1,16 @@
 # Linux verification for Warpdrop 1.0.0-rc.1
 
-## Phone encryption and decoy checks
+## Local checks for the current source
 
-The [latest Linux run](verification/linux-security-2026-12-16/run.log) passed 20 Rust and five JavaScript tests, formatting, strict Clippy, the documentation command (zero examples), release build and process checks. [Cargo audit](verification/linux-security-2026-12-16/audit.json) reported zero matches and warnings for 238 dependencies. [Release SHA-256](verification/linux-security-2026-12-16/release.sha256) supersedes the previous binary hashes.
+Run `node --test tests/web-ui.test.mjs` for the embedded browser script. The simulated browser checks include concurrent denial, retry after a busy response and reloads without a credential.
+
+With Python 3.11+, cryptography and Node 22+, run `python3 -B tools/check-phone.py --gateway-only`. It runs the phone page in a simulated DOM against a loopback Python gateway with a temporary synthetic inbox. This covers browser encryption, counters, denial, single delivery and replay rejection. It skips Warpdrop HTTPS, native storage and physical devices.
+
+For the full local integration check, run `cargo build --locked --release` on Linux, then `install -Dm755 target/release/warpdrop target/linux-x86_64/warpdrop` in a clean test checkout and `python3 -B tools/check-phone.py`. The default check requires that executable and verifies the local certificate fingerprint. Neither command opens a public tunnel. Record the tested commit, helper hashes, binary hash and separate logs for each mode.
+
+## Archived phone encryption and decoy checks, 16 December 2026
+
+The [archived WSL2 run](verification/linux-security-2026-12-16/run.log) passed 20 Rust and five JavaScript tests, formatting, strict Clippy, the documentation command (zero examples), release build and process checks. [Cargo audit](verification/linux-security-2026-12-16/audit.json) reported zero matches and warnings for 238 dependencies. [Release SHA-256](verification/linux-security-2026-12-16/release.sha256) supersedes the previous binary hashes.
 
 The [local encrypted test](verification/linux-security-2026-12-16/phone.log) runs the actual phone script using Node Web Crypto and a minimal simulated DOM. It checks decoy counters, access denial, file contents, return encryption, tamper, reflection, plaintext and replay rejection, and one matching saved file through pinned Warpdrop HTTPS. The recorded counters are synthetic test events. No public tunnel was opened by these checks. Android and the encrypted public route remain unverified. The earlier public endpoint checks predate payload encryption.
 
@@ -58,6 +66,6 @@ A Python HTTPS client checked the displayed SHA-256 fingerprint against the pres
 
 ## Reproduce
 
-Run `WARPDROP_TEST_MDNS=1 bash tests/verify-linux.sh` in a Linux checkout with a C toolchain, stable Rust with Clippy and rustfmt, cargo-audit, Node and Python 3.11 or later. Use an isolated network with no other Warpdrop senders for the discovery check. The script records results under target/verification and compares input hashes before and after. Recheck the archived inputs from the project root with `sha256sum -c verification/linux-2026-12-16/inputs.sha256`. The repository requests LF line endings for these inputs. The release hash refers to the Linux build path. The local executable has since been updated.
+Run `WARPDROP_TEST_MDNS=1 bash tests/verify-linux.sh` in a Linux checkout with a C toolchain, stable Rust with Clippy and rustfmt, cargo-audit, Node and Python 3.11 or later. Use an isolated network with no other Warpdrop senders for the discovery check. The script records results under target/verification and compares input hashes before and after. Compare the 16 December security archive with `sha256sum -c verification/linux-security-2026-12-16/inputs.sha256`. Differences are expected on later source revisions. The repository requests LF line endings for these inputs. The release hash refers to the Linux build path. The local executable has since been updated.
 
 [Remaining release gates](TASK.md) include native platforms, a physical LAN and phone, independent protocol review and signed distribution. No power-loss, hostile-local-writer or production-readiness claim follows from these runs.
