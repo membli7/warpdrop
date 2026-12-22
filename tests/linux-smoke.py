@@ -16,6 +16,9 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+if not __debug__:
+    raise SystemExit("Smoke checks require Python assertions, remove -O or PYTHONOPTIMIZE")
+
 exe = str(Path("target/release/warpdrop").resolve())
 
 
@@ -125,12 +128,15 @@ def reject_linked_inbox():
 
 
 def https():
-    result = run("send", "sample", "--web")
+    # Keep synthetic HTTPS sessions and their decoys on the test host.
+    args = ("send", "sample", "--web", "--web-loopback")
+    result = run(*args)
     assert result.returncode and b"--allow-web-output" in result.stderr
     assert b"https://" not in result.stderr and not Path("Downloads/Warpdrop").exists()
-    with process("send", "sample", "--web", "--allow-web-output", stderr=sp.PIPE) as server:
+    with process(*args, "--allow-web-output", stderr=sp.PIPE) as server:
         info = until(server.stderr.fileno(), rb"Ctrl\+C to stop\.").decode()
         host, port, token = re.search(r"https://([\d.]+):(\d+)/#([a-f0-9]+)", info).groups()
+        assert host == "127.0.0.1", "expected a loopback HTTPS listener"
         fingerprint = re.search(r"SHA-256: ([a-f0-9]+)", info)[1]
         auth = {"Authorization": "Bearer " + token}
 
@@ -164,10 +170,11 @@ def https():
         assert len(copies) == 2 and all(f.read_bytes() == b"example" for f in copies)
         server.send_signal(signal.SIGINT)
         assert server.wait(timeout=10) == 0
-        print("PASS HTTPS fingerprint, token rejection, file, ZIP, upload, private inbox and stop")
+        assert not list(inbox.glob(".warpdrop-canary-*.txt")), "canary remained after shutdown"
+        print("PASS loopback HTTPS fingerprint, token rejection, file, ZIP, upload, inbox and cleanup")
 
 
-    with process("send", "sample", "--web", "--allow-web-output", "--web-seconds", "2",
+    with process(*args, "--allow-web-output", "--web-seconds", "2",
                  stderr=sp.PIPE) as short:
         until(short.stderr.fileno(), rb"Ctrl\+C to stop\.")
         start = time.monotonic()
