@@ -1,4 +1,4 @@
-name: Verify security-patch on Linux
+name: Verify security-patch
 
 on:
   push:
@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: warpdrop-security-patch-linux
+  group: warpdrop-security-patch
   cancel-in-progress: true
 
 jobs:
@@ -51,3 +51,39 @@ jobs:
             fi
           done
           test "${{ steps.scanner.outcome }}" = success
+
+  native:
+    name: Native tests on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify checkout and prepare native test directories
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup component add clippy rustfmt
+          rustc -Vv
+          cargo -V
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # The receiver rejects symlink ancestors, including /var on macOS.
+            echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
+          fi
+      - name: Run native unit and integration tests with synthetic data
+        run: cargo test --locked --all-targets --no-fail-fast
+      - name: Check native targets with Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build the native release binary without publishing
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --release --bin warpdrop
