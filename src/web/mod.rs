@@ -1,6 +1,6 @@
-use crate::chunker::{checked, private_dir, sanitize, Source};
+use crate::chunker::{checked, sanitize, Source};
 use crate::security::{Controller, FailsafeController, DEFAULT_MAX};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use axum::extract::ConnectInfo;
 use axum::{
     body::{Body, Bytes},
@@ -413,7 +413,7 @@ pub async fn serve_protected(
     }
     key.zeroize();
     let inbox = crate::downloads::destination()?;
-    private_dir(&inbox, true).context("create Downloads/Warpdrop")?;
+    // arm validates ancestors before creating the inbox or its canary.
     security.arm(&inbox)?;
     let inbox = inbox.canonicalize()?;
     let url = Zeroizing::new(format!("https://{}/#{}", listener.local_addr()?, *token));

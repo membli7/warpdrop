@@ -110,6 +110,20 @@ def resume():
         print("PASS SIGINT and restart", count, "chunks resumed,", big.stat().st_size, "bytes")
 
 
+def reject_linked_inbox():
+    outside = Path("unused-parent").resolve()
+    outside.mkdir()
+    alias = Path("downloads-link").resolve()
+    alias.symlink_to(outside, target_is_directory=True)
+    result = sp.run([exe, "send", "sample", "--web", "--web-loopback",
+                     "--allow-web-output", "--honeypot=false", "--web-seconds", "2"],
+                    env=dict(os.environ, WARPDROP_DOWNLOADS=str(alias)),
+                    stdin=sp.DEVNULL, capture_output=True, timeout=10)
+    assert result.returncode == 42 and b"https://" not in result.stderr
+    assert not list(outside.iterdir())
+    print("PASS linked inbox rejected before directory creation")
+
+
 def https():
     result = run("send", "sample", "--web")
     assert result.returncode and b"--allow-web-output" in result.stderr
@@ -187,6 +201,7 @@ with tempfile.TemporaryDirectory() as tmp:
         result = run("clip", "recv", *peer)
         assert result.stdout == "héllo".encode() and result.returncode == sender.wait(timeout=10) == 0
         print("PASS UTF-8 text")
+    reject_linked_inbox()
     https()
     with offer("send", "sample") as (sender, peer):
         result = run("recv", *peer, "--accept")
