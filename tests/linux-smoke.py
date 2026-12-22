@@ -56,12 +56,22 @@ def run(*args):
     return sp.run([exe, *args], stdin=sp.DEVNULL, capture_output=True, timeout=30)
 
 
+def attach_terminal():
+    # This single-threaded Linux harness runs the child with the PTY slave
+    # already on stdin. Give it a controlling terminal and all three standard
+    # streams so Crossterm can query the window even when CI pipes stdout.
+    os.login_tty(0)
+
+
 def consent(key, label):
     with offer("send", "sample") as (sender, peer):
         master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (30, 120))
         try:
-            with process("recv", *peer, "--out", label, stdin=slave, stderr=slave) as recv:
+            with process("recv", *peer, "--out", label, stdin=slave,
+                         preexec_fn=attach_terminal) as recv:
+                os.close(slave)
+                slave = None
                 prompt = until(master, rb"Expires in 90 seconds\.")
                 assert b"Incoming folder: sample" in prompt and peer[0].encode() not in prompt
                 assert not Path(label).exists()
@@ -80,7 +90,8 @@ def consent(key, label):
                     assert not Path(label).exists()
         finally:
             os.close(master)
-            os.close(slave)
+            if slave is not None:
+                os.close(slave)
     print("PASS terminal", label)
 
 
